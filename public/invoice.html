@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>NodDesk GST Invoice</title>
+<style>
+:root{--bg:#f3f4fa;--card:#fff;--soft:#f5f6fb;--line:#e3e6f0;--text:#141a2e;--muted:#6f7890;--ac:#4438d0}
+[data-theme=dark]{--bg:#0d1020;--card:#171b30;--soft:#202540;--line:#2d3352;--text:#eceeff;--muted:#99a1bf;--ac:#958fff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,Roboto,sans-serif}
+header,main{max-width:640px;margin:auto;padding:12px 14px}header{display:flex;justify-content:space-between;align-items:center;font-size:19px;font-weight:800}
+main{padding-bottom:110px}section{display:none}section.on{display:block}
+button{font:700 14px system-ui;border:0;border-radius:14px;min-height:48px;padding:0 16px;background:var(--card);color:var(--text)}
+.pri{background:var(--ac);color:#fff}.wide{width:100%;margin-top:10px}
+.card{background:var(--card);border-radius:20px;padding:16px;margin-bottom:12px;box-shadow:0 6px 20px -14px #0006}
+.hero{background:linear-gradient(145deg,#2a2390,#5a4be0);color:#fff}.hero b{display:block;font-size:22px;overflow-wrap:anywhere}.hero>b{font-size:36px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+h3{margin:0 0 10px;font-size:16px}label{display:block;font-size:12px;color:var(--muted);margin-bottom:10px;min-width:0}
+input,textarea,select{display:block;width:100%;min-height:48px;margin-top:4px;padding:10px 12px;border:1px solid var(--line);border-radius:13px;background:var(--soft);color:var(--text);font:16px system-ui}
+.item{border-top:1px solid var(--line);padding-top:12px}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;gap:6px;background:var(--card);border-top:1px solid var(--line);padding:8px 8px calc(8px + env(safe-area-inset-bottom))}
+nav button{flex:1;color:var(--muted)}nav .on{background:var(--ac);color:#fff}
+#invoice{background:#fff;color:#141a2e;border-radius:16px;padding:16px;font-size:12px;overflow-wrap:anywhere}
+#invoice table{width:100%;border-collapse:collapse;margin:12px 0}#invoice td,#invoice th{padding:6px 3px;border-bottom:1px solid #e8eaf2;text-align:right}
+#invoice td:first-child,#invoice th:first-child{text-align:left}.r{display:flex;justify-content:space-between}
+</style></head><body>
+<header><span>NodDesk GST Invoice</span><button id="backDashboard" type="button">Dashboard</button><button id="theme">Light / Dark</button></header>
+<main>
+<section id="home">
+ <div class="card hero">Total invoiced<b id="tI"></b><div class="two"><div>Received<b id="tR"></b></div><div>Pending<b id="tP"></b></div></div></div>
+ <h3>Recent transactions</h3><div id="list"></div>
+</section>
+<section id="create">
+ <div class="card" style="background:var(--soft)"><h3>Company details</h3><p id="companySummary" style="color:var(--muted);margin:0 0 8px">Loading saved company details…</p><button type="button" id="editCompany">Edit company setup</button></div>
+ <div hidden><input id="cName"><textarea id="cAddr"></textarea><input id="cGst"><input id="cState"><input id="cPhone"></div>
+ <div class="card"><h3>Customer</h3><label>Name<input id="bName"></label><label>Address<textarea id="bAddr"></textarea></label>
+  <div class="two"><label>GSTIN<input id="bGst" maxlength="15"></label><label>Place of supply<input id="bState" value="Kerala"></label></div></div>
+ <div class="card"><h3>Invoice</h3><div class="two"><label>Number<input id="no" value="INV-001"></label><label>Date<input id="date" type="date"></label>
+  <label>Tax type<select id="type"><option value="intra">CGST + SGST</option><option value="inter">IGST</option></select></label>
+  <label>Price<select id="mode"><option value="excl">Add GST</option><option value="incl">Includes GST</option></select></label></div></div>
+ <div class="card"><h3>Items</h3><div id="items"></div><button id="add" class="wide">+ Add item</button></div>
+ <div class="card"><h3>Payment entries</h3><p style="color:var(--muted);font-size:12px;margin-top:-6px">Record each amount separately with its purpose.</p><div id="payments"></div><button id="addPayment" class="wide" type="button">+ Add payment</button><label>Notes / terms<textarea id="note"></textarea></label></div>
+</section>
+<section id="preview"><div id="invoice"></div><button id="pdf" class="pri wide">Download PDF</button><button id="share" class="wide">Share</button></section>
+<button id="save" class="pri wide">Save invoice</button>
+</main>
+<nav><button data-go="home">Home</button><button data-go="create">New bill</button><button data-go="preview">Preview</button></nav>
+
+<script>
+const $=i=>document.getElementById(i), n=v=>parseFloat(v)||0, rs=v=>'₹'+v.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const KEY='noddesk.transactions.v1', F={company:{name:'cName',addr:'cAddr',gst:'cGst',state:'cState',phone:'cPhone'},customer:{name:'bName',addr:'bAddr',gst:'bGst',state:'bState'},meta:{no:'no',date:'date',type:'type',mode:'mode'}};
+const load=()=>{try{return JSON.parse(localStorage.getItem(KEY))||[]}catch(e){return[]}};
+const store=l=>{try{localStorage.setItem(KEY,JSON.stringify(l));return true}catch(e){alert('Could not save on this phone');return false}};
+const COMPANY_KEY='noddesk.company.profile.v1';
+function getCompany(){try{return JSON.parse(localStorage.getItem(COMPANY_KEY)||'{}')}catch(e){return {}}}
+function applyCompany(){const c=getCompany();$('cName').value=c.name||'';$('cAddr').value=c.address||'';$('cGst').value=c.gstin||'';$('cState').value=c.state||'Kerala';$('cPhone').value=[c.phone,c.email].filter(Boolean).join(' / ');const summary=$('companySummary');if(summary)summary.textContent=c.name?`${c.name} · ${c.gstin||'GSTIN not added'} · ${c.phone||''}`:'Company setup is not completed. Please add your business details first.';}
+
+function go(v){document.querySelectorAll('section,nav button').forEach(e=>e.classList.toggle('on',(e.dataset.go||e.id)===v));$('save').hidden=v==='home';scrollTo(0,0)}
+function addItem(d={}){const e=document.createElement('div');e.className='item';
+ e.innerHTML=`<label>Description<input data-k="name" value="${esc(d.name)}"></label><div class="two"><label>HSN / SAC<input data-k="hsn" value="${esc(d.hsn)}"></label><label>Qty<input data-k="qty" type="number" value="${esc(d.qty??1)}"></label><label>Rate (₹)<input data-k="rate" type="number" value="${esc(d.rate??0)}"></label><label>GST %<select data-k="gst">${[0,5,12,18,28].map(g=>`<option ${g==(d.gst??18)?'selected':''}>${g}</option>`).join('')}</select></label></div><button class="del">Remove item</button>`;
+ $('items').append(e)}
+function addPayment(d={}){const e=document.createElement('div');e.className='item payment';e.innerHTML=`<div class="two"><label>Payment purpose<select data-p="type">${['Token Payment','Advance Payment','Product Payment','Installation Charge','Service Charge','Final Payment','Other'].map(x=>`<option ${x===(d.type||'Token Payment')?'selected':''}>${x}</option>`).join('')}</select></label><label>Amount (₹)<input data-p="amount" type="number" min="0" step="0.01" value="${esc(d.amount??'')}"></label><label>Date<input data-p="date" type="date" value="${esc(d.date||new Date().toLocaleDateString('en-CA'))}"></label><label>Mode<select data-p="mode">${['Cash','UPI','Bank Transfer','Card','Other'].map(x=>`<option ${x===(d.mode||'UPI')?'selected':''}>${x}</option>`).join('')}</select></label></div><label>Reference number<input data-p="ref" value="${esc(d.ref||'')}"></label><label>Notes<input data-p="notes" value="${esc(d.notes||'')}"></label><button type="button" class="removePayment">Remove payment</button>`;$('payments').append(e)}
+function state(){const s={};for(const g in F){s[g]={};for(const k in F[g])s[g][k]=$(F[g][k]).value}
+ s.items=[...$('items').children].map(c=>Object.fromEntries([...c.querySelectorAll('[data-k]')].map(i=>[i.dataset.k,i.value])));s.payments=[...$('payments').children].map(c=>({type:c.querySelector('[data-p=type]').value,amount:c.querySelector('[data-p=amount]').value,date:c.querySelector('[data-p=date]').value,mode:c.querySelector('[data-p=mode]').value,ref:c.querySelector('[data-p=ref]').value,notes:c.querySelector('[data-p=notes]').value}));s.note=$('note').value;return s}
+function calc(s){let tax=0,gst=0;const rows=s.items.map(i=>{const a=n(i.qty)*n(i.rate),r=n(i.gst)/100,t=s.meta.mode==='incl'?a/(1+r):a;tax+=t;gst+=t*r;return{...i,total:t*(1+r)}});const payments=(s.payments||[]).map(p=>({...p,amount:n(p.amount)}));return{rows,tax,gst,total:tax+gst,paid:payments.reduce((a,p)=>a+p.amount,0),payments}}
+const row=(a,b)=>`<div class="r"><span>${a}</span><b>${b}</b></div>`;
+function render(){const s=state(),c=calc(s),a=s.company,b=s.customer,due=c.total-c.paid;
+ $('invoice').innerHTML=`<h2 style="margin:0">${esc(a.name||'Your Company')}</h2><div style="white-space:pre-line">${esc(a.addr)}</div><div>${a.gst?'GSTIN: '+esc(a.gst.toUpperCase()):''} ${esc(a.phone)}</div><hr>
+ ${row('TAX INVOICE '+esc(s.meta.no),esc(s.meta.date.split('-').reverse().join('-')))}<p style="white-space:pre-line"><b>Billed to: ${esc(b.name||'Customer')}</b>\n${esc(b.addr)}\nGSTIN: ${esc(b.gst.toUpperCase()||'Unregistered')}\nPlace of supply: ${esc(b.state)}</p>
+ <table><tr><th>Item</th><th>Qty</th><th>Rate</th><th>GST</th><th>Amount</th></tr>${c.rows.map(i=>`<tr><td>${esc(i.name||'Item')}${i.hsn?'<br><small>HSN: '+esc(i.hsn)+'</small>':''}</td><td>${esc(i.qty)}</td><td>${rs(n(i.rate))}</td><td>${esc(i.gst)}%</td><td>${rs(i.total)}</td></tr>`).join('')}</table>
+ ${row('Taxable value',rs(c.tax))}${s.meta.type==='intra'?row('CGST',rs(c.gst/2))+row('SGST',rs(c.gst/2)):row('IGST',rs(c.gst))}${row('Total',rs(c.total))}${row('Amount received',rs(c.paid))}${c.payments.length?'<h3>Payment breakdown</h3><table><tr><th>Purpose / Date</th><th>Mode</th><th>Amount</th></tr>'+c.payments.map(p=>`<tr><td>${esc(p.type)}<br><small>${esc(p.date||'')}</small>${p.notes?'<br><small>'+esc(p.notes)+'</small>':''}</td><td>${esc(p.mode)}${p.ref?'<br><small>'+esc(p.ref)+'</small>':''}</td><td>${rs(p.amount)}</td></tr>`).join('')+'</table>':''}${row(due<0?'Overpaid':'Balance due',rs(Math.abs(due)))}
+ <p style="white-space:pre-line">${esc(s.note)}</p><p style="text-align:right;margin-top:40px">Authorised Signatory</p>`}
+function history(){const l=load(),sum=f=>rs(l.reduce((x,t)=>x+f(t),0));$('tI').textContent=sum(t=>t.total);$('tR').textContent=sum(t=>t.paid);$('tP').textContent=sum(t=>Math.max(t.pending,0));
+ $('list').innerHTML=l.map(t=>`<div class="card" data-id="${+t.id}">${row(esc(t.no),rs(t.total))}<div>${esc(t.customer)} · ${esc(t.date)} · ${t.paid>=t.total&&t.total>0?'Paid':t.paid>0?'Partial':'Pending'}</div><div class="two"><button data-a="load">Load</button><button data-a="del">Delete</button></div></div>`).join('')||'<div class="card">No invoices yet. Tap New bill to start.</div>'}
+document.onclick=e=>{const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.go)go(b.dataset.go);
+ if(b.className==='del'&&$('items').children.length>1){b.parentNode.remove();render()}if(b.classList.contains('removePayment')){b.closest('.payment').remove();render()}
+ if(b.dataset.a){const l=load(),t=l.find(x=>x.id==b.closest('[data-id]').dataset.id);
+  if(b.dataset.a==='del'){if(confirm('Delete '+t.no+'?')){store(l.filter(x=>x!==t));history()}return}
+  const s=t.state;for(const g in F)for(const k in F[g])$(F[g][k]).value=s[g][k]||'';$('payments').innerHTML='';(s.payments||((n(s.paid)>0)?[{type:'Previous payment',amount:s.paid,date:s.meta.date,mode:'Other'}]:[])).forEach(addPayment);$('note').value=s.note||'';$('items').innerHTML='';s.items.forEach(addItem);render();go('create')}};
+$('editCompany').onclick=()=>location.href='company-setup.html';$('add').onclick=()=>{addItem();render()};$('addPayment').onclick=()=>{addPayment();render()};$('backDashboard').onclick=()=>location.href='dashboard.html';$('create').oninput=$('create').onchange=render;
+$('save').onclick=()=>{const s=state(),c=calc(s);if(!s.company.name&&!s.customer.name)return alert('Add a company or customer name first');
+ if(store([{id:Date.now(),no:s.meta.no||'INV-001',date:s.meta.date,customer:s.customer.name||'Unnamed customer',total:c.total,paid:c.paid,pending:c.total-c.paid,state:s},...load()].slice(0,150))){history();alert('Invoice saved')}};
+async function makePdf(){if(!window.html2canvas||!window.jspdf)throw new Error('PDF libraries are unavailable. Connect to the internet and try again.');const node=$('invoice');const canvas=await html2canvas(node,{scale:2,backgroundColor:'#ffffff',useCORS:true});const {jsPDF}=window.jspdf;const pdf=new jsPDF({orientation:'portrait',unit:'mm',format:'a4'});const img=canvas.toDataURL('image/jpeg',0.95);const w=190,h=canvas.height*w/canvas.width;let y=0;while(y<h){if(y>0)pdf.addPage();pdf.addImage(img,'JPEG',10,10-y,w,h);y+=277;}return pdf;}
+
+const theme=t=>{document.documentElement.dataset.theme=t;try{localStorage.setItem('noddesk.theme',t)}catch(e){}};
+$('theme').onclick=()=>theme(document.documentElement.dataset.theme==='dark'?'light':'dark');
+try{theme(localStorage.getItem('noddesk.theme')||'light')}catch(e){}
+$('date').value=new Date().toLocaleDateString('en-CA');applyCompany();addItem();addPayment();render();history();go('home');if(location.hash==='#history')go('home');
+</script><script type="module">import {auth,db,authReady} from './firebase.js';import {onAuthStateChanged} from 'https://www.gstatic.com/firebasejs/12.6.0/firebase-auth.js';import {doc,getDoc} from 'https://www.gstatic.com/firebasejs/12.6.0/firebase-firestore.js';await authReady;onAuthStateChanged(auth,async user=>{if(!user){location.replace('login.html');return;}try{const snap=await getDoc(doc(db,'subscriptions',user.uid));const sub=snap.exists()?snap.data():null;const exp=sub?.expiresAt?(sub.expiresAt.toDate?sub.expiresAt.toDate():new Date(sub.expiresAt)):null;if(!sub||sub.status!=='active'||!exp||exp.getTime()<=Date.now()){location.replace('subscription.html?status='+encodeURIComponent(sub?.status||'inactive'));}}catch(e){alert('Could not verify subscription. Please connect to the internet and try again.');location.replace('dashboard.html');}});</script><script type="module" src="./invoice-native.bundle.js"></script>
+</body></html>

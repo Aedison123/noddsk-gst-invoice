@@ -1,0 +1,11 @@
+import { auth, db, authReady } from './firebase.js';
+import { onAuthStateChanged, signOut } from 'https://www.gstatic.com/firebasejs/12.6.0/firebase-auth.js';
+import { doc, getDoc } from 'https://www.gstatic.com/firebasejs/12.6.0/firebase-firestore.js';
+const $=id=>document.getElementById(id); let active=false;
+await authReady;
+onAuthStateChanged(auth,async user=>{if(!user){location.replace('login.html');return;}$('userName').textContent=user.displayName||'User';$('userEmail').textContent=user.email||'';try{const s=await getDoc(doc(db,'subscriptions',user.uid));const d=s.exists()?s.data():null;const exp=d?.expiresAt?(d.expiresAt.toDate?d.expiresAt.toDate():new Date(d.expiresAt)):null;active=!!d&&d.status==='active'&&exp&&exp.getTime()>Date.now();$('subscriptionBtn').textContent=active?`Plan: ${d.plan||'Active'} · ${exp.toLocaleDateString()}`:'Subscription inactive – contact NodDesk';$('dashboardMessage').textContent=active?`Subscription active until ${exp.toLocaleDateString()}. Your invoices and company details remain saved on this device.`:'Your subscription is inactive or expired. Contact NodDesk to activate access. Existing invoices remain stored on this device.';}catch(e){$('dashboardMessage').textContent='Unable to verify subscription. Connect to the internet and refresh.';}});
+$('logoutBtn').addEventListener('click',async()=>{await signOut(auth);location.replace('login.html')});
+$('createInvoiceBtn').addEventListener('click',()=>{if(!active){location.href='subscription.html';return;}location.href='invoice.html'});
+$('companyBtn').addEventListener('click',()=>location.href='company-setup.html');
+$('historyBtn').addEventListener('click',()=>location.href='invoice.html#history');
+$('subscriptionBtn').addEventListener('click',()=>location.href='subscription.html');

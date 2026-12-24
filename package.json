@@ -1,0 +1,29 @@
+{
+  "name": "gst-invoice",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "npx firebase-tools serve --only hosting",
+    "deploy": "npx firebase-tools deploy --only hosting",
+    "build:invoice": "esbuild public/invoice-native.js --bundle --format=esm --platform=browser --target=es2020 --outfile=public/invoice-native.bundle.js"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.0.0",
+    "@capacitor/core": "^9.0.0",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/share": "^9.0.0",
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
+    "html2canvas": "^1.4.1",
+    "jspdf": "^4.2.1",
+    "razorpay": "^2.9.9"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "^4.0.0",
+    "@capacitor/cli": "^9.0.0",
+    "esbuild": "^0.28.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}

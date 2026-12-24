@@ -1,0 +1,22 @@
+{
+  "name": "functions",
+  "description": "NodDesk GST Invoice Payment Backend",
+  "scripts": {
+    "start": "node server.js",
+    "serve": "firebase emulators:start --only functions",
+    "shell": "firebase functions:shell",
+    "deploy": "firebase deploy --only functions",
+    "logs": "firebase functions:log"
+  },
+  "engines": {
+    "node": "24"
+  },
+  "main": "server.js",
+  "dependencies": {
+    "firebase-admin": "^13.6.0",
+    "razorpay": "^2.9.9",
+    "express": "^4.21.2",
+    "cors": "^2.8.5"
+  },
+  "private": true
+}

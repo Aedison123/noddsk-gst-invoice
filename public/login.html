@@ -1,0 +1,85 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NodDesk GST Invoice - Login</title>
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    body {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #f2f7f5;
+      font-family: Arial, sans-serif;
+      padding: 20px;
+    }
+    .auth-card {
+      width: 100%;
+      max-width: 420px;
+      background: white;
+      padding: 32px;
+      border-radius: 18px;
+      box-shadow: 0 8px 30px rgba(0,0,0,.08);
+    }
+    .auth-card h1 { color: #08785b; margin-bottom: 8px; }
+    .auth-card p { color: #667085; margin-bottom: 24px; }
+    .auth-card input {
+      width: 100%;
+      padding: 13px;
+      margin: 8px 0 16px;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      box-sizing: border-box;
+    }
+    .auth-card button {
+      width: 100%;
+      padding: 14px;
+      border: 0;
+      border-radius: 8px;
+      background: #08785b;
+      color: white;
+      font-weight: bold;
+      cursor: pointer;
+      margin-top: 8px;
+    }
+    .switch {
+      text-align: center;
+      margin-top: 20px;
+      cursor: pointer;
+      color: #08785b;
+    }
+    #message { margin-top: 14px; font-size: 14px; }
+  </style>
+</head>
+<body>
+
+  <div class="auth-card">
+    <h1>NodDesk GST Invoice</h1>
+    <p id="subtitle">Login to your account</p>
+
+    <form id="authForm">
+      <label id="nameLabel" hidden>Full Name</label>
+      <input id="name" type="text" placeholder="Full Name" hidden>
+
+      <label>Email Address</label>
+      <input id="email" type="email" placeholder="Enter email" required>
+
+      <label>Password</label>
+      <input id="password" type="password"
+             placeholder="Enter password" minlength="6" required>
+
+      <button type="submit" id="submitBtn">Login</button>
+    </form>
+
+    <div class="switch" id="switchMode">
+      Don't have an account? Register
+    </div>
+
+    <div id="message" role="status"></div>
+  </div>
+
+  <script type="module" src="/auth.js"></script>
+</body>
+</html>
