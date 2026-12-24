@@ -1,1 +1,145 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Subscription Required · NodDesk</title><style>body{font:16px system-ui;background:#f2f6f4;color:#17352b;display:grid;place-items:center;min-height:100vh;margin:0}.box{background:white;padding:28px;border-radius:18px;max-width:440px;margin:18px;box-shadow:0 12px 36px #0001}button{padding:12px 18px;border:0;border-radius:10px;background:#087b5c;color:white;font-weight:700}</style></head><body><main class="box"><h2>Subscription required</h2><p>Your NodDesk GST Invoice subscription is inactive or expired. Please contact NodDesk to activate or renew your plan.</p><p id="status"></p><button onclick="location.href='dashboard.html'">Back to dashboard</button><button onclick="location.href='login.html'" style="background:#e8f1ed;color:#07513f">Logout / Login</button></main><script>document.getElementById('status').textContent='Status: '+(new URLSearchParams(location.search).get('status')||'inactive')</script></body></html>
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NodDesk GST Invoice - Subscription</title>
+
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 30px 16px;
+      min-height: 100vh;
+      background: #f2f7f5;
+      color: #17352b;
+      font-family: Arial, sans-serif;
+    }
+
+    .container {
+      max-width: 1050px;
+      margin: auto;
+      text-align: center;
+    }
+
+    h1 { color: #08785b; margin-bottom: 8px; }
+    .subtitle { color: #667085; margin-bottom: 30px; }
+
+    .plans {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 20px;
+      text-align: left;
+    }
+
+    .plan {
+      background: white;
+      padding: 26px;
+      border-radius: 16px;
+      box-shadow: 0 8px 25px rgba(0,0,0,.06);
+      border: 1px solid #e5ece8;
+    }
+
+    .plan h2 { margin-top: 0; color: #08785b; }
+    .price { font-size: 32px; font-weight: bold; margin: 20px 0; }
+    .duration { color: #667085; font-size: 14px; }
+    .plan ul { padding-left: 20px; line-height: 2; color: #475467; }
+
+    button {
+      width: 100%;
+      padding: 14px;
+      border: 0;
+      border-radius: 9px;
+      background: #08785b;
+      color: white;
+      font-size: 15px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+
+    button:disabled { opacity: .6; cursor: not-allowed; }
+
+    .current {
+      background: #e3f5ed;
+      border-radius: 10px;
+      padding: 14px;
+      margin: 20px auto;
+      max-width: 600px;
+      display: none;
+    }
+
+    #message {
+      margin: 20px auto;
+      max-width: 600px;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    .back {
+      display: inline-block;
+      margin-top: 25px;
+      color: #08785b;
+      text-decoration: none;
+    }
+  </style>
+</head>
+
+<body>
+  <main class="container">
+    <h1>NodDesk GST Invoice</h1>
+    <p class="subtitle">Choose your subscription plan and continue using all features.</p>
+
+    <div id="currentSubscription" class="current"></div>
+
+    <section class="plans">
+
+      <article class="plan">
+        <h2>Monthly</h2>
+        <div class="price">₹49</div>
+        <p class="duration">Valid for 30 days</p>
+        <ul>
+          <li>Invoice management</li>
+          <li>Customer management</li>
+          <li>GST billing features</li>
+        </ul>
+        <button class="payBtn" data-plan="monthly">Pay ₹49</button>
+      </article>
+
+      <article class="plan">
+        <h2>Quarterly</h2>
+        <div class="price">₹99</div>
+        <p class="duration">Valid for 90 days</p>
+        <ul>
+          <li>Invoice management</li>
+          <li>Customer management</li>
+          <li>GST billing features</li>
+        </ul>
+        <button class="payBtn" data-plan="quarterly">Pay ₹99</button>
+      </article>
+
+      <article class="plan">
+        <h2>Yearly</h2>
+        <div class="price">₹999</div>
+        <p class="duration">Valid for 365 days</p>
+        <ul>
+          <li>Invoice management</li>
+          <li>Customer management</li>
+          <li>GST billing features</li>
+        </ul>
+        <button class="payBtn" data-plan="yearly">Pay ₹999</button>
+      </article>
+
+    </section>
+
+    <div id="message" role="status"></div>
+
+    <a class="back" href="dashboard.html">← Back to Dashboard</a>
+  </main>
+
+  <script type="module" src="/subscription.js"></script>
+</body>
+</html>
