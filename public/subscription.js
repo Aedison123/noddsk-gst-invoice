@@ -21,7 +21,6 @@ function showMessage(text, isError = false) {
 
 function getDate(value) {
   if (!value) return null;
-
   if (value.toDate) return value.toDate();
 
   const date = new Date(value);
@@ -101,16 +100,18 @@ async function startPayment(plan) {
     return;
   }
 
-  if (!window.Razorpay) {
-    showMessage("Payment service could not load. Please refresh and try again.", true);
-    return;
-  }
-
   payButtons.forEach(button => button.disabled = true);
   showMessage("Connecting to secure payment gateway...");
 
   try {
     const order = await createOrder(plan);
+
+    const isNative =
+      window.Capacitor?.isNativePlatform?.() === true;
+
+    if (!isNative && !window.Razorpay) {
+      throw new Error("Payment service could not load. Please refresh.");
+    }
 
     const options = {
       key: order.keyId,
@@ -129,31 +130,35 @@ async function startPayment(plan) {
         color: "#08785b"
       },
 
-      handler: async function (paymentResponse) {
-        showMessage("Payment received. Verifying your payment...");
+      ...(isNative ? {
+        callback_url: `${API_URL}/razorpay-callback`,
+        redirect: true
+      } : {
+        handler: async function(paymentResponse) {
+          showMessage("Payment received. Verifying...");
 
-        try {
-          await verifyPayment(paymentResponse);
+          try {
+            await verifyPayment(paymentResponse);
+            showMessage("Payment verified! Subscription activated.");
 
-          showMessage("Payment verified! Your subscription is now active.");
+            setTimeout(() => {
+              window.location.href = "/dashboard.html";
+            }, 1500);
 
-          setTimeout(() => {
-            window.location.href = "/dashboard.html";
-          }, 1500);
-
-        } catch (error) {
-          console.error(error);
-          showMessage(
-            "Payment was received, but verification could not be completed. Please contact NodDesk with your payment ID: " +
-            paymentResponse.razorpay_payment_id,
-            true
-          );
-          payButtons.forEach(button => button.disabled = false);
+          } catch (error) {
+            console.error(error);
+            showMessage(
+              "Payment received but verification failed. Payment ID: " +
+              paymentResponse.razorpay_payment_id,
+              true
+            );
+            payButtons.forEach(button => button.disabled = false);
+          }
         }
-      },
+      }),
 
       modal: {
-        ondismiss: function () {
+        ondismiss: function() {
           showMessage("Payment window closed. You can try again.");
           payButtons.forEach(button => button.disabled = false);
         }
@@ -162,7 +167,7 @@ async function startPayment(plan) {
 
     const checkout = new Razorpay(options);
 
-    checkout.on("payment.failed", function (response) {
+    checkout.on("payment.failed", function(response) {
       showMessage(
         response.error.description || "Payment failed. Please try again.",
         true
