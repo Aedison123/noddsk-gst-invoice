@@ -19,6 +19,12 @@ function showMessage(text, isError = false) {
   message.style.color = isError ? "#c0392b" : "#08785b";
 }
 
+function setButtonsDisabled(disabled) {
+  payButtons.forEach(button => {
+    button.disabled = disabled;
+  });
+}
+
 function getDate(value) {
   if (!value) return null;
   if (value.toDate) return value.toDate();
@@ -94,13 +100,133 @@ async function verifyPayment(paymentResponse) {
   return data;
 }
 
+async function handleSuccessfulPayment(paymentResponse) {
+  showMessage("Payment received. Verifying securely...");
+
+  try {
+    await verifyPayment(paymentResponse);
+
+    showMessage("Payment verified! Subscription activated.");
+
+    setTimeout(() => {
+      window.location.href = "/dashboard.html";
+    }, 1500);
+
+  } catch (error) {
+    console.error("Payment verification failed:", error);
+
+    showMessage(
+      "Payment received, but verification failed. Please contact support. Payment ID: " +
+      (paymentResponse.razorpay_payment_id || "Unavailable"),
+      true
+    );
+
+    setButtonsDisabled(false);
+  }
+}
+
+async function startNativePayment(order, plan) {
+  const nativePlugin =
+    window.Capacitor?.Plugins?.RazorpayPlugin;
+
+  if (!nativePlugin || typeof nativePlugin.startPayment !== "function") {
+    throw new Error(
+      "Native Razorpay plugin not found. Please sync and rebuild the Android app."
+    );
+  }
+
+  const paymentResponse = await nativePlugin.startPayment({
+    key: order.keyId,
+    amount: order.amount,
+    currency: order.currency,
+    name: "NodDesk Pvt Ltd",
+    description: `NodDesk GST Invoice - ${plan} subscription`,
+    order_id: order.orderId,
+
+    prefill: {
+      name: currentUser.displayName || "",
+      email: currentUser.email || ""
+    },
+
+    theme: {
+      color: "#08785b"
+    }
+  });
+
+  if (
+    !paymentResponse ||
+    !paymentResponse.razorpay_payment_id ||
+    !paymentResponse.razorpay_order_id ||
+    !paymentResponse.razorpay_signature
+  ) {
+    throw new Error(
+      "Payment response is incomplete. Please contact support before retrying."
+    );
+  }
+
+  await handleSuccessfulPayment(paymentResponse);
+}
+
+function startWebPayment(order, plan) {
+  if (!window.Razorpay) {
+    throw new Error("Payment service could not load. Please refresh.");
+  }
+
+  const options = {
+    key: order.keyId,
+    amount: order.amount,
+    currency: order.currency,
+    name: "NodDesk Pvt Ltd",
+    description: `NodDesk GST Invoice - ${plan} subscription`,
+    order_id: order.orderId,
+
+    prefill: {
+      name: currentUser.displayName || "",
+      email: currentUser.email || ""
+    },
+
+    theme: {
+      color: "#08785b"
+    },
+
+    handler: async function(paymentResponse) {
+      await handleSuccessfulPayment(paymentResponse);
+    },
+
+    modal: {
+      ondismiss: function() {
+        showMessage("Payment window closed. You can try again.");
+        setButtonsDisabled(false);
+      }
+    }
+  };
+
+  const checkout = new window.Razorpay(options);
+
+  checkout.on("payment.failed", function(response) {
+    showMessage(
+      response.error?.description || "Payment failed. Please try again.",
+      true
+    );
+
+    setButtonsDisabled(false);
+  });
+
+  checkout.open();
+}
+
 async function startPayment(plan) {
   if (!currentUser) {
     window.location.href = "/login.html";
     return;
   }
 
-  payButtons.forEach(button => button.disabled = true);
+  if (!plan) {
+    showMessage("Please select a subscription plan.", true);
+    return;
+  }
+
+  setButtonsDisabled(true);
   showMessage("Connecting to secure payment gateway...");
 
   try {
@@ -109,78 +235,21 @@ async function startPayment(plan) {
     const isNative =
       window.Capacitor?.isNativePlatform?.() === true;
 
-    if (!isNative && !window.Razorpay) {
-      throw new Error("Payment service could not load. Please refresh.");
+    if (isNative) {
+      await startNativePayment(order, plan);
+    } else {
+      startWebPayment(order, plan);
     }
 
-    const options = {
-      key: order.keyId,
-      amount: order.amount,
-      currency: order.currency,
-      name: "NodDesk Pvt Ltd",
-      description: `NodDesk GST Invoice - ${plan} subscription`,
-      order_id: order.orderId,
-
-      prefill: {
-        name: currentUser.displayName || "",
-        email: currentUser.email || ""
-      },
-
-      theme: {
-        color: "#08785b"
-      },
-
-      ...(isNative ? {
-        callback_url: `${API_URL}/razorpay-callback`,
-        redirect: true
-      } : {
-        handler: async function(paymentResponse) {
-          showMessage("Payment received. Verifying...");
-
-          try {
-            await verifyPayment(paymentResponse);
-            showMessage("Payment verified! Subscription activated.");
-
-            setTimeout(() => {
-              window.location.href = "/dashboard.html";
-            }, 1500);
-
-          } catch (error) {
-            console.error(error);
-            showMessage(
-              "Payment received but verification failed. Payment ID: " +
-              paymentResponse.razorpay_payment_id,
-              true
-            );
-            payButtons.forEach(button => button.disabled = false);
-          }
-        }
-      }),
-
-      modal: {
-        ondismiss: function() {
-          showMessage("Payment window closed. You can try again.");
-          payButtons.forEach(button => button.disabled = false);
-        }
-      }
-    };
-
-    const checkout = new Razorpay(options);
-
-    checkout.on("payment.failed", function(response) {
-      showMessage(
-        response.error.description || "Payment failed. Please try again.",
-        true
-      );
-      payButtons.forEach(button => button.disabled = false);
-    });
-
-    checkout.open();
-
   } catch (error) {
-    console.error(error);
-    showMessage(error.message || "Something went wrong.", true);
-    payButtons.forEach(button => button.disabled = false);
+    console.error("Payment error:", error);
+
+    showMessage(
+      error.message || "Something went wrong.",
+      true
+    );
+
+    setButtonsDisabled(false);
   }
 }
 

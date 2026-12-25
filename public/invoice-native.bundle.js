@@ -686,15 +686,15 @@ var init_web = __esm({
       }
       static doUpgrade(event) {
         const eventTarget = event.target;
-        const db = eventTarget.result;
+        const db2 = eventTarget.result;
         switch (event.oldVersion) {
           case 0:
           case 1:
           default: {
-            if (db.objectStoreNames.contains("FileStorage")) {
-              db.deleteObjectStore("FileStorage");
+            if (db2.objectStoreNames.contains("FileStorage")) {
+              db2.deleteObjectStore("FileStorage");
             }
-            const store = db.createObjectStore("FileStorage", { keyPath: "path" });
+            const store = db2.createObjectStore("FileStorage", { keyPath: "path" });
             store.createIndex("by_folder", "folder");
           }
         }
@@ -22458,6 +22458,163 @@ var init_index_es = __esm({
   }
 });
 
+// public/firebase.js
+import { initializeApp } from "https://www.gstatic.com/firebasejs/12.6.0/firebase-app.js";
+import {
+  getAuth,
+  setPersistence,
+  browserLocalPersistence
+} from "https://www.gstatic.com/firebasejs/12.6.0/firebase-auth.js";
+import {
+  getFirestore
+} from "https://www.gstatic.com/firebasejs/12.6.0/firebase-firestore.js";
+var firebaseConfig, app, auth, db, authReady;
+var init_firebase = __esm({
+  "public/firebase.js"() {
+    firebaseConfig = {
+      apiKey: "AIzaSyBw3Iwax1VNCWiGMLTauYH6RXBvFoxXSgE",
+      authDomain: "nodbilling.firebaseapp.com",
+      projectId: "nodbilling",
+      storageBucket: "nodbilling.firebasestorage.app",
+      messagingSenderId: "560042945972",
+      appId: "1:560042945972:web:2cb5ea747bc70ead7b96e1",
+      measurementId: "G-M2XMW7X2ND"
+    };
+    app = initializeApp(firebaseConfig);
+    auth = getAuth(app);
+    db = getFirestore(app);
+    authReady = setPersistence(
+      auth,
+      browserLocalPersistence
+    );
+  }
+});
+
+// public/invoice-access.js
+var invoice_access_exports = {};
+__export(invoice_access_exports, {
+  getInvoiceStatus: () => getInvoiceStatus,
+  migrateLegacyInvoices: () => migrateLegacyInvoices,
+  registerInvoice: () => registerInvoice,
+  unlockInvoice: () => unlockInvoice
+});
+async function api(path, body = {}) {
+  await authReady;
+  const user = auth.currentUser;
+  if (!user) throw new Error("Please login again.");
+  const token = await user.getIdToken();
+  const response = await fetch(`${API_URL}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token}`
+    },
+    body: JSON.stringify(body)
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error || "Request failed.");
+  }
+  return data;
+}
+async function registerInvoice(invoiceId, invoiceNo) {
+  return api("/register-invoice", {
+    invoiceId: String(invoiceId),
+    invoiceNo
+  });
+}
+async function getInvoiceStatus(invoiceId) {
+  return api("/invoice-status", {
+    invoiceId: String(invoiceId)
+  });
+}
+async function migrateLegacyInvoices(invoiceIds) {
+  return api("/migrate-legacy-invoices", {
+    invoiceIds: invoiceIds.map(String)
+  });
+}
+async function unlockInvoice(invoiceId) {
+  const order = await api("/create-invoice-unlock-order", {
+    invoiceId: String(invoiceId)
+  });
+  const nativePlugin = window.Capacitor?.Plugins?.RazorpayPlugin;
+  let payment;
+  if (window.Capacitor?.isNativePlatform?.()) {
+    if (!nativePlugin?.startPayment) {
+      throw new Error("Android payment plugin not found.");
+    }
+    payment = await nativePlugin.startPayment({
+      key: order.keyId,
+      amount: order.amount,
+      currency: order.currency,
+      name: "NodDesk Pvt Ltd",
+      description: "Permanent invoice unlock",
+      order_id: order.orderId,
+      prefill: {
+        email: auth.currentUser?.email || ""
+      },
+      theme: {
+        color: "#08785b"
+      }
+    });
+  } else {
+    if (!window.Razorpay) {
+      throw new Error("Razorpay Checkout could not load.");
+    }
+    payment = await new Promise((resolve2, reject) => {
+      const checkout = new window.Razorpay({
+        key: order.keyId,
+        amount: order.amount,
+        currency: order.currency,
+        name: "NodDesk Pvt Ltd",
+        description: "Permanent invoice unlock",
+        order_id: order.orderId,
+        handler: resolve2,
+        modal: {
+          ondismiss: () => reject(
+            new Error("Payment cancelled.")
+          )
+        },
+        theme: {
+          color: "#08785b"
+        }
+      });
+      checkout.on("payment.failed", () => {
+        reject(new Error("Payment failed. Please try again."));
+      });
+      checkout.open();
+    });
+  }
+  const orderId = payment?.razorpay_order_id || payment?.razorpayOrderId || payment?.orderId;
+  const paymentId = payment?.razorpay_payment_id || payment?.razorpayPaymentId || payment?.paymentId;
+  const signature = payment?.razorpay_signature || payment?.razorpaySignature || payment?.signature;
+  if (!orderId || !paymentId || !signature) {
+    throw new Error("Payment response incomplete.");
+  }
+  const result = await api("/verify-invoice-unlock-payment", {
+    razorpay_order_id: orderId,
+    razorpay_payment_id: paymentId,
+    razorpay_signature: signature
+  });
+  if (!result.success) {
+    throw new Error("Invoice unlock verification failed.");
+  }
+  return result;
+}
+var API_URL;
+var init_invoice_access = __esm({
+  "public/invoice-access.js"() {
+    init_firebase();
+    API_URL = "https://noddsk-gst-payment-api.onrender.com";
+    window.NodDeskInvoiceAccess = {
+      registerInvoice,
+      getInvoiceStatus,
+      migrateLegacyInvoices,
+      unlockInvoice
+    };
+  }
+});
+
 // public/invoice-native.js
 init_dist();
 
@@ -36012,6 +36169,23 @@ E.API.PDFObject = (function() {
 // public/invoice-native.js
 var byId = (id) => document.getElementById(id);
 var safeName = (value) => String(value || "invoice").replace(/[^a-z0-9._-]+/gi, "_").replace(/^_+|_+$/g, "") || "invoice";
+async function ensureInvoiceUnlocked() {
+  const invoiceId = window.NodDeskActiveInvoiceId?.();
+  if (!invoiceId) {
+    throw new Error("Please save this invoice first. Only saved invoices can be downloaded or shared.");
+  }
+  const access = await Promise.resolve().then(() => (init_invoice_access(), invoice_access_exports));
+  const status = await access.getInvoiceStatus(String(invoiceId));
+  if (status?.unlocked === true || status?.legacy === true) return;
+  const confirmPayment = window.confirm("This invoice is locked. Pay \u20B929 once to permanently unlock PDF download and sharing for this invoice. Continue?");
+  if (!confirmPayment) throw new Error("Invoice remains locked.");
+  const result = await access.unlockInvoice(String(invoiceId));
+  if (result?.unlocked === true || result?.success === true || result?.status === "success") return;
+  const refreshed = await access.getInvoiceStatus(String(invoiceId));
+  if (refreshed?.unlocked !== true && refreshed?.legacy !== true) {
+    throw new Error("Payment is not yet verified. Please try again after confirmation.");
+  }
+}
 async function createPdf() {
   const invoice = byId("invoice");
   if (!invoice || !invoice.innerText.trim()) throw new Error("Invoice preview is empty. Open Preview and try again.");
@@ -36053,8 +36227,10 @@ byId("pdf")?.addEventListener("click", async (event) => {
   const button = event.currentTarget;
   const original = button.textContent;
   button.disabled = true;
-  button.textContent = "Creating PDF\u2026";
+  button.textContent = "Checking access\u2026";
   try {
+    await ensureInvoiceUnlocked();
+    button.textContent = "Creating PDF\u2026";
     const { pdf, fileName } = await createPdf();
     if (Capacitor.isNativePlatform()) {
       await saveOnAndroid(pdf, fileName, Directory.Documents);
@@ -36074,8 +36250,10 @@ byId("share")?.addEventListener("click", async (event) => {
   const button = event.currentTarget;
   const original = button.textContent;
   button.disabled = true;
-  button.textContent = "Preparing PDF\u2026";
+  button.textContent = "Checking access\u2026";
   try {
+    await ensureInvoiceUnlocked();
+    button.textContent = "Preparing PDF\u2026";
     const { pdf, fileName } = await createPdf();
     if (Capacitor.isNativePlatform()) {
       const saved = await saveOnAndroid(pdf, fileName, Directory.Cache);

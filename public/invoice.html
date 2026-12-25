@@ -53,6 +53,8 @@ const COMPANY_KEY='noddesk.company.profile.v1';
 function getCompany(){try{return JSON.parse(localStorage.getItem(COMPANY_KEY)||'{}')}catch(e){return {}}}
 function applyCompany(){const c=getCompany();$('cName').value=c.name||'';$('cAddr').value=c.address||'';$('cGst').value=c.gstin||'';$('cState').value=c.state||'Kerala';$('cPhone').value=[c.phone,c.email].filter(Boolean).join(' / ');const summary=$('companySummary');if(summary)summary.textContent=c.name?`${c.name} · ${c.gstin||'GSTIN not added'} · ${c.phone||''}`:'Company setup is not completed. Please add your business details first.';}
 
+let activeInvoiceId = null;
+window.NodDeskActiveInvoiceId = () => activeInvoiceId;
 function go(v){document.querySelectorAll('section,nav button').forEach(e=>e.classList.toggle('on',(e.dataset.go||e.id)===v));$('save').hidden=v==='home';scrollTo(0,0)}
 function addItem(d={}){const e=document.createElement('div');e.className='item';
  e.innerHTML=`<label>Description<input data-k="name" value="${esc(d.name)}"></label><div class="two"><label>HSN / SAC<input data-k="hsn" value="${esc(d.hsn)}"></label><label>Qty<input data-k="qty" type="number" value="${esc(d.qty??1)}"></label><label>Rate (₹)<input data-k="rate" type="number" value="${esc(d.rate??0)}"></label><label>GST %<select data-k="gst">${[0,5,12,18,28].map(g=>`<option ${g==(d.gst??18)?'selected':''}>${g}</option>`).join('')}</select></label></div><button class="del">Remove item</button>`;
@@ -71,14 +73,52 @@ function render(){const s=state(),c=calc(s),a=s.company,b=s.customer,due=c.total
 function history(){const l=load(),sum=f=>rs(l.reduce((x,t)=>x+f(t),0));$('tI').textContent=sum(t=>t.total);$('tR').textContent=sum(t=>t.paid);$('tP').textContent=sum(t=>Math.max(t.pending,0));
  $('list').innerHTML=l.map(t=>`<div class="card" data-id="${+t.id}">${row(esc(t.no),rs(t.total))}<div>${esc(t.customer)} · ${esc(t.date)} · ${t.paid>=t.total&&t.total>0?'Paid':t.paid>0?'Partial':'Pending'}</div><div class="two"><button data-a="load">Load</button><button data-a="del">Delete</button></div></div>`).join('')||'<div class="card">No invoices yet. Tap New bill to start.</div>'}
 document.onclick=e=>{const b=e.target.closest('button');if(!b)return;
- if(b.dataset.go)go(b.dataset.go);
+ if(b.dataset.go){if(b.dataset.go==='create')activeInvoiceId=null;go(b.dataset.go);}
  if(b.className==='del'&&$('items').children.length>1){b.parentNode.remove();render()}if(b.classList.contains('removePayment')){b.closest('.payment').remove();render()}
  if(b.dataset.a){const l=load(),t=l.find(x=>x.id==b.closest('[data-id]').dataset.id);
   if(b.dataset.a==='del'){if(confirm('Delete '+t.no+'?')){store(l.filter(x=>x!==t));history()}return}
-  const s=t.state;for(const g in F)for(const k in F[g])$(F[g][k]).value=s[g][k]||'';$('payments').innerHTML='';(s.payments||((n(s.paid)>0)?[{type:'Previous payment',amount:s.paid,date:s.meta.date,mode:'Other'}]:[])).forEach(addPayment);$('note').value=s.note||'';$('items').innerHTML='';s.items.forEach(addItem);render();go('create')}};
+  activeInvoiceId=String(t.id);const s=t.state;for(const g in F)for(const k in F[g])$(F[g][k]).value=s[g][k]||'';$('payments').innerHTML='';(s.payments||((n(s.paid)>0)?[{type:'Previous payment',amount:s.paid,date:s.meta.date,mode:'Other'}]:[])).forEach(addPayment);$('note').value=s.note||'';$('items').innerHTML='';s.items.forEach(addItem);render();go('create')}};
 $('editCompany').onclick=()=>location.href='company-setup.html';$('add').onclick=()=>{addItem();render()};$('addPayment').onclick=()=>{addPayment();render()};$('backDashboard').onclick=()=>location.href='dashboard.html';$('create').oninput=$('create').onchange=render;
-$('save').onclick=()=>{const s=state(),c=calc(s);if(!s.company.name&&!s.customer.name)return alert('Add a company or customer name first');
- if(store([{id:Date.now(),no:s.meta.no||'INV-001',date:s.meta.date,customer:s.customer.name||'Unnamed customer',total:c.total,paid:c.paid,pending:c.total-c.paid,state:s},...load()].slice(0,150))){history();alert('Invoice saved')}};
+$('save').onclick = async () => {
+  const s = state(), c = calc(s);
+  if (!s.company.name && !s.customer.name) {
+    alert('Add a company or customer name first');
+    return;
+  }
+
+  const invoiceId = String(Date.now());
+  const invoiceNo = s.meta.no || 'INV-001';
+  const previous = load();
+  const record = {
+    id: invoiceId,
+    no: invoiceNo,
+    date: s.meta.date,
+    customer: s.customer.name || 'Unnamed customer',
+    total: c.total,
+    paid: c.paid,
+    pending: c.total - c.paid,
+    state: s
+  };
+
+  try {
+    const access = await import('./invoice-access.js');
+    const result = await access.registerInvoice(invoiceId, invoiceNo);
+    record.unlocked = result.unlocked === true;
+    activeInvoiceId = invoiceId;
+
+    if (!store([record, ...previous].slice(0, 150))) {
+      alert('Invoice registration completed, but local saving failed. Please do not create another invoice; contact support to restore this invoice.');
+      return;
+    }
+
+    history();
+    alert(result.unlocked
+      ? 'Invoice saved successfully!'
+      : 'Invoice saved. Your included quota is exhausted. Pay ₹29 to unlock PDF download and sharing.');
+  } catch (error) {
+    alert(error.message || 'Invoice registration failed. Please try again.');
+  }
+};
 async function makePdf(){if(!window.html2canvas||!window.jspdf)throw new Error('PDF libraries are unavailable. Connect to the internet and try again.');const node=$('invoice');const canvas=await html2canvas(node,{scale:2,backgroundColor:'#ffffff',useCORS:true});const {jsPDF}=window.jspdf;const pdf=new jsPDF({orientation:'portrait',unit:'mm',format:'a4'});const img=canvas.toDataURL('image/jpeg',0.95);const w=190,h=canvas.height*w/canvas.width;let y=0;while(y<h){if(y>0)pdf.addPage();pdf.addImage(img,'JPEG',10,10-y,w,h);y+=277;}return pdf;}
 
 const theme=t=>{document.documentElement.dataset.theme=t;try{localStorage.setItem('noddesk.theme',t)}catch(e){}};

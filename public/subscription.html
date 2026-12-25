@@ -47,7 +47,12 @@
     .plan h2 { margin-top: 0; color: #08785b; }
     .price { font-size: 32px; font-weight: bold; margin: 20px 0; }
     .duration { color: #667085; font-size: 14px; }
-    .plan ul { padding-left: 20px; line-height: 2; color: #475467; }
+
+    .plan ul {
+      padding-left: 20px;
+      line-height: 2;
+      color: #475467;
+    }
 
     button {
       width: 100%;
@@ -79,6 +84,13 @@
       line-height: 1.6;
     }
 
+    .extra-info {
+      margin-top: 25px;
+      color: #667085;
+      font-size: 14px;
+      line-height: 1.8;
+    }
+
     .back {
       display: inline-block;
       margin-top: 25px;
@@ -90,56 +102,95 @@
 
 <body>
   <main class="container">
+
     <h1>NodDesk GST Invoice</h1>
-    <p class="subtitle">Choose your subscription plan and continue using all features.</p>
+    <p class="subtitle">
+      Choose your subscription plan and continue using all features.
+    </p>
 
     <div id="currentSubscription" class="current"></div>
 
     <section class="plans">
 
+      <!-- MONTHLY PLAN -->
       <article class="plan">
         <h2>Monthly</h2>
         <div class="price">₹49</div>
         <p class="duration">Valid for 30 days</p>
+
         <ul>
-          <li>Invoice management</li>
+          <li>100 Invoices</li>
           <li>Customer management</li>
           <li>GST billing features</li>
+          <li>Invoice PDF download</li>
+          <li>Invoice sharing</li>
         </ul>
-        <button class="payBtn" data-plan="monthly">Pay ₹49</button>
+
+        <button class="payBtn" data-plan="monthly">
+          Pay ₹49
+        </button>
       </article>
 
+      <!-- QUARTERLY PLAN -->
       <article class="plan">
         <h2>Quarterly</h2>
         <div class="price">₹99</div>
-        <p class="duration">Valid for 90 days</p>
+        <p class="duration">Valid for 3 months</p>
+
         <ul>
-          <li>Invoice management</li>
+          <li>300 Invoices</li>
           <li>Customer management</li>
           <li>GST billing features</li>
+          <li>Invoice PDF download</li>
+          <li>Invoice sharing</li>
         </ul>
-        <button class="payBtn" data-plan="quarterly">Pay ₹99</button>
+
+        <button class="payBtn" data-plan="quarterly">
+          Pay ₹99
+        </button>
       </article>
 
+      <!-- YEARLY PLAN -->
       <article class="plan">
         <h2>Yearly</h2>
-        <div class="price">₹999</div>
-        <p class="duration">Valid for 365 days</p>
+        <div class="price">₹1,999</div>
+        <p class="duration">Valid for 1 year</p>
+
         <ul>
-          <li>Invoice management</li>
+          <li>Unlimited Invoices</li>
           <li>Customer management</li>
           <li>GST billing features</li>
+          <li>Invoice PDF download</li>
+          <li>Invoice sharing</li>
         </ul>
-        <button class="payBtn" data-plan="yearly">Pay ₹999</button>
+
+        <button class="payBtn" data-plan="yearly">
+          Pay ₹1,999
+        </button>
       </article>
 
     </section>
 
+    <div class="extra-info">
+      <p>
+        Extra invoice after your subscription quota:
+        <strong>₹29 per invoice</strong>
+      </p>
+      <p>
+        Once unlocked, that invoice can be downloaded and shared
+        without paying again.
+      </p>
+    </div>
+
     <div id="message" role="status"></div>
 
-    <a class="back" href="dashboard.html">← Back to Dashboard</a>
+    <a class="back" href="dashboard.html">
+      ← Back to Dashboard
+    </a>
+
   </main>
 
   <script type="module" src="/subscription.js"></script>
+
 </body>
 </html>

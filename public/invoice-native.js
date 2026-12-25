@@ -7,6 +7,29 @@ import { jsPDF } from 'jspdf';
 const byId = (id) => document.getElementById(id);
 const safeName = (value) => String(value || 'invoice').replace(/[^a-z0-9._-]+/gi, '_').replace(/^_+|_+$/g, '') || 'invoice';
 
+async function ensureInvoiceUnlocked() {
+  const invoiceId = window.NodDeskActiveInvoiceId?.();
+  if (!invoiceId) {
+    throw new Error('Please save this invoice first. Only saved invoices can be downloaded or shared.');
+  }
+
+  const access = await import('./invoice-access.js');
+  const status = await access.getInvoiceStatus(String(invoiceId));
+  if (status?.unlocked === true || status?.legacy === true) return;
+
+  const confirmPayment = window.confirm('This invoice is locked. Pay ₹29 once to permanently unlock PDF download and sharing for this invoice. Continue?');
+  if (!confirmPayment) throw new Error('Invoice remains locked.');
+
+  const result = await access.unlockInvoice(String(invoiceId));
+  if (result?.unlocked === true || result?.success === true || result?.status === 'success') return;
+
+  // Re-check with the server; only the server's verified status allows PDF access.
+  const refreshed = await access.getInvoiceStatus(String(invoiceId));
+  if (refreshed?.unlocked !== true && refreshed?.legacy !== true) {
+    throw new Error('Payment is not yet verified. Please try again after confirmation.');
+  }
+}
+
 async function createPdf() {
   const invoice = byId('invoice');
   if (!invoice || !invoice.innerText.trim()) throw new Error('Invoice preview is empty. Open Preview and try again.');
@@ -51,8 +74,10 @@ byId('pdf')?.addEventListener('click', async (event) => {
   const button = event.currentTarget;
   const original = button.textContent;
   button.disabled = true;
-  button.textContent = 'Creating PDF…';
+  button.textContent = 'Checking access…';
   try {
+    await ensureInvoiceUnlocked();
+    button.textContent = 'Creating PDF…';
     const { pdf, fileName } = await createPdf();
     if (Capacitor.isNativePlatform()) {
       await saveOnAndroid(pdf, fileName, Directory.Documents);
@@ -73,8 +98,10 @@ byId('share')?.addEventListener('click', async (event) => {
   const button = event.currentTarget;
   const original = button.textContent;
   button.disabled = true;
-  button.textContent = 'Preparing PDF…';
+  button.textContent = 'Checking access…';
   try {
+    await ensureInvoiceUnlocked();
+    button.textContent = 'Preparing PDF…';
     const { pdf, fileName } = await createPdf();
     if (Capacitor.isNativePlatform()) {
       const saved = await saveOnAndroid(pdf, fileName, Directory.Cache);
