@@ -44,18 +44,17 @@ const razorpay = new Razorpay({
   key_secret: process.env.RAZORPAY_KEY_SECRET
 });
 
-// TEST MODE QUOTAS
-// Before LIVE launch, change monthly: 100 and quarterly: 300.
+// ORIGINAL SUBSCRIPTION QUOTAS
 const plans = {
   monthly: {
     amount: 4900,
     days: 30,
-    quota: 5
+    quota: 100
   },
   quarterly: {
     amount: 9900,
     days: 90,
-    quota: 5
+    quota: 300
   },
   yearly: {
     amount: 199900,
@@ -99,7 +98,16 @@ function makePeriod(planId, startDate) {
 
 function getPeriods(subscription) {
   if (Array.isArray(subscription.periods)) {
-    return subscription.periods;
+    // Refresh old test quotas from the authoritative plan configuration.
+    // Preserve dates and the number of invoices already used.
+    return subscription.periods.map(period => {
+      const plan = plans[period.plan];
+      return {
+        ...period,
+        quota: plan ? plan.quota : period.quota,
+        used: Number(period.used || 0)
+      };
+    });
   }
 
   // Backward compatibility with existing subscription documents.
