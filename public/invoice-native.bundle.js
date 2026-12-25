@@ -22496,8 +22496,22 @@ __export(invoice_access_exports, {
   getInvoiceStatus: () => getInvoiceStatus,
   migrateLegacyInvoices: () => migrateLegacyInvoices,
   registerInvoice: () => registerInvoice,
+  showInvoicePaymentScreen: () => showInvoicePaymentScreen,
   unlockInvoice: () => unlockInvoice
 });
+function loadRazorpay() {
+  if (window.Razorpay) return Promise.resolve();
+  if (!razorpayLoader) {
+    razorpayLoader = new Promise((resolve2, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://checkout.razorpay.com/v1/checkout.js";
+      script.onload = () => window.Razorpay ? resolve2() : reject(new Error("Razorpay failed to initialize."));
+      script.onerror = () => reject(new Error("Could not load Razorpay. Check your internet connection."));
+      document.head.appendChild(script);
+    });
+  }
+  return razorpayLoader;
+}
 async function api(path, body = {}) {
   await authReady;
   const user = auth.currentUser;
@@ -22511,7 +22525,13 @@ async function api(path, body = {}) {
     },
     body: JSON.stringify(body)
   });
-  const data = await response.json();
+  const raw = await response.text();
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new Error(`Payment server returned an invalid response (${response.status}). Please try again.`);
+  }
   if (!response.ok) {
     throw new Error(data.error || "Request failed.");
   }
@@ -22537,71 +22557,154 @@ async function unlockInvoice(invoiceId) {
   const order = await api("/create-invoice-unlock-order", {
     invoiceId: String(invoiceId)
   });
-  const nativePlugin = window.Capacitor?.Plugins?.RazorpayPlugin;
-  let payment;
-  if (window.Capacitor?.isNativePlatform?.()) {
-    if (!nativePlugin?.startPayment) {
+  const native = window.Capacitor?.isNativePlatform?.();
+  if (native) {
+    const plugin = window.Capacitor?.Plugins?.RazorpayPlugin;
+    if (!plugin?.startPayment) {
       throw new Error("Android payment plugin not found.");
     }
-    payment = await nativePlugin.startPayment({
+    const payment2 = await plugin.startPayment({
       key: order.keyId,
       amount: order.amount,
       currency: order.currency,
       name: "NodDesk Pvt Ltd",
       description: "Permanent invoice unlock",
       order_id: order.orderId,
-      prefill: {
-        email: auth.currentUser?.email || ""
-      },
-      theme: {
-        color: "#08785b"
+      prefill: { email: auth.currentUser?.email || "" },
+      theme: { color: "#4438d0" }
+    });
+    const result2 = await api("/verify-invoice-unlock-payment", {
+      razorpay_order_id: payment2.razorpay_order_id || payment2.razorpayOrderId || payment2.orderId,
+      razorpay_payment_id: payment2.razorpay_payment_id || payment2.razorpayPaymentId || payment2.paymentId,
+      razorpay_signature: payment2.razorpay_signature || payment2.razorpaySignature || payment2.signature
+    });
+    if (!result2.success) throw new Error("Payment verification failed.");
+    return result2;
+  }
+  await loadRazorpay();
+  const payment = await new Promise((resolve2, reject) => {
+    const checkout = new window.Razorpay({
+      key: order.keyId,
+      amount: order.amount,
+      currency: order.currency,
+      name: "NodDesk Pvt Ltd",
+      description: "Permanent invoice unlock",
+      order_id: order.orderId,
+      prefill: { email: auth.currentUser?.email || "" },
+      theme: { color: "#4438d0" },
+      handler: resolve2,
+      modal: {
+        ondismiss: () => reject(new Error("Payment cancelled."))
       }
     });
-  } else {
-    if (!window.Razorpay) {
-      throw new Error("Razorpay Checkout could not load.");
-    }
-    payment = await new Promise((resolve2, reject) => {
-      const checkout = new window.Razorpay({
-        key: order.keyId,
-        amount: order.amount,
-        currency: order.currency,
-        name: "NodDesk Pvt Ltd",
-        description: "Permanent invoice unlock",
-        order_id: order.orderId,
-        handler: resolve2,
-        modal: {
-          ondismiss: () => reject(
-            new Error("Payment cancelled.")
-          )
-        },
-        theme: {
-          color: "#08785b"
-        }
-      });
-      checkout.on("payment.failed", () => {
-        reject(new Error("Payment failed. Please try again."));
-      });
-      checkout.open();
+    checkout.on("payment.failed", () => {
+      reject(new Error("Payment failed. Please try again."));
     });
-  }
-  const orderId = payment?.razorpay_order_id || payment?.razorpayOrderId || payment?.orderId;
-  const paymentId = payment?.razorpay_payment_id || payment?.razorpayPaymentId || payment?.paymentId;
-  const signature = payment?.razorpay_signature || payment?.razorpaySignature || payment?.signature;
-  if (!orderId || !paymentId || !signature) {
-    throw new Error("Payment response incomplete.");
-  }
-  const result = await api("/verify-invoice-unlock-payment", {
-    razorpay_order_id: orderId,
-    razorpay_payment_id: paymentId,
-    razorpay_signature: signature
+    checkout.open();
   });
-  if (!result.success) {
-    throw new Error("Invoice unlock verification failed.");
-  }
+  const result = await api("/verify-invoice-unlock-payment", {
+    razorpay_order_id: payment.razorpay_order_id,
+    razorpay_payment_id: payment.razorpay_payment_id,
+    razorpay_signature: payment.razorpay_signature
+  });
+  if (!result.success) throw new Error("Payment verification failed.");
   return result;
 }
-var API_URL;
+function showInvoicePaymentScreen(invoiceId, invoiceNo, onUnlocked) {
+  document.getElementById("noddesk-payment-overlay")?.remove();
+  const overlay = document.createElement("div");
+  overlay.id = "noddesk-payment-overlay";
+  overlay.innerHTML = `
+    <div class="nd-payment-card" role="dialog" aria-modal="true"
+         aria-labelledby="nd-payment-title">
+      <button class="nd-payment-close" type="button" aria-label="Close">\xD7</button>
+      <div class="nd-payment-icon">\u{1F512}</div>
+      <h2 id="nd-payment-title">Invoice quota exhausted</h2>
+      <p class="nd-payment-description">
+        Your subscription's included invoice quota has been used.
+        This invoice is saved, but PDF download and sharing require a one-time unlock.
+      </p>
+      <div class="nd-payment-amount">\u20B929</div>
+      <p class="nd-payment-caption">One-time payment for this invoice</p>
+      <div class="nd-payment-details">
+        <div><span>Invoice number</span><strong>${escapeText(invoiceNo || "Current invoice")}</strong></div>
+        <div><span>Unlock charge</span><strong>\u20B929</strong></div>
+      </div>
+      <p class="nd-payment-note">\u2713 Pay once. This invoice stays unlocked permanently.</p>
+      <div class="nd-payment-error" role="alert"></div>
+      <button class="nd-payment-pay" type="button">Pay \u20B929 & Unlock Invoice</button>
+      <small>Secure payment powered by Razorpay</small>
+    </div>`;
+  const style = document.createElement("style");
+  style.id = "nd-payment-styles";
+  style.textContent = `
+    #noddesk-payment-overlay {
+      position:fixed; inset:0; z-index:99999; display:grid;
+      place-items:center; padding:18px; background:rgba(10,14,30,.68);
+      backdrop-filter:blur(5px);
+    }
+    .nd-payment-card {
+      position:relative; width:min(100%,420px); padding:28px 22px;
+      border-radius:24px; background:var(--card,#fff); color:var(--text,#141a2e);
+      box-shadow:0 24px 80px #0004; text-align:center;
+      font-family:system-ui,Arial,sans-serif;
+    }
+    .nd-payment-close {
+      position:absolute; right:14px; top:12px; min-height:36px;
+      width:36px; padding:0; border-radius:50%; font-size:24px;
+      background:var(--soft,#f5f6fb); color:var(--text,#141a2e);
+    }
+    .nd-payment-icon { font-size:32px; margin:8px 0 12px; }
+    .nd-payment-card h2 { margin:0 0 10px; font-size:22px; }
+    .nd-payment-description { color:var(--muted,#6f7890); line-height:1.6; font-size:14px; }
+    .nd-payment-amount { font-size:42px; font-weight:800; margin-top:18px; }
+    .nd-payment-caption { margin:0 0 18px; color:var(--muted,#6f7890); font-size:13px; }
+    .nd-payment-details { text-align:left; border-block:1px solid var(--line,#e3e6f0); padding:14px 0; }
+    .nd-payment-details div { display:flex; justify-content:space-between; gap:12px; margin:7px 0; font-size:13px; }
+    .nd-payment-details span { color:var(--muted,#6f7890); }
+    .nd-payment-note { color:#08785b; font-size:13px; margin:16px 0; }
+    .nd-payment-pay { width:100%; background:#4438d0; color:white; border-radius:13px; margin:8px 0 12px; }
+    .nd-payment-pay:disabled { opacity:.6; }
+    .nd-payment-card small { color:var(--muted,#6f7890); }
+    .nd-payment-error { color:#c62828; font-size:13px; min-height:18px; }
+  `;
+  if (!document.getElementById("nd-payment-styles")) {
+    document.head.appendChild(style);
+  }
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  overlay.querySelector(".nd-payment-close").onclick = close;
+  overlay.addEventListener("click", (e2) => {
+    if (e2.target === overlay) close();
+  });
+  const payButton = overlay.querySelector(".nd-payment-pay");
+  const errorBox = overlay.querySelector(".nd-payment-error");
+  payButton.onclick = async () => {
+    payButton.disabled = true;
+    payButton.textContent = "Opening secure payment\u2026";
+    errorBox.textContent = "";
+    try {
+      await unlockInvoice(invoiceId);
+      close();
+      if (typeof onUnlocked === "function") await onUnlocked();
+    } catch (error) {
+      errorBox.textContent = error.message || "Payment could not be completed.";
+      payButton.disabled = false;
+      payButton.textContent = "Try Payment Again";
+    }
+  };
+  return close;
+}
+function escapeText(value) {
+  return String(value).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[ch]);
+}
+var API_URL, razorpayLoader;
 var init_invoice_access = __esm({
   "public/invoice-access.js"() {
     init_firebase();
@@ -22610,7 +22713,8 @@ var init_invoice_access = __esm({
       registerInvoice,
       getInvoiceStatus,
       migrateLegacyInvoices,
-      unlockInvoice
+      unlockInvoice,
+      showInvoicePaymentScreen
     };
   }
 });
@@ -36176,19 +36280,37 @@ async function ensureInvoiceUnlocked() {
   }
   const access = await Promise.resolve().then(() => (init_invoice_access(), invoice_access_exports));
   const status = await access.getInvoiceStatus(String(invoiceId));
-  if (status?.unlocked === true || status?.legacy === true) return;
-  const confirmPayment = window.confirm("This invoice is locked. Pay \u20B929 once to permanently unlock PDF download and sharing for this invoice. Continue?");
-  if (!confirmPayment) throw new Error("Invoice remains locked.");
-  const result = await access.unlockInvoice(String(invoiceId));
-  if (result?.unlocked === true || result?.success === true || result?.status === "success") return;
+  if (status?.unlocked === true || status?.legacy === true) {
+    return true;
+  }
+  await new Promise((resolve2, reject) => {
+    access.showInvoicePaymentScreen(
+      String(invoiceId),
+      byId("no")?.value || "Current invoice",
+      resolve2
+    );
+    const overlay = document.getElementById("noddesk-payment-overlay");
+    const closeButton = overlay?.querySelector(".nd-payment-close");
+    closeButton?.addEventListener("click", () => {
+      reject(new Error("Invoice remains locked. Payment is required to download or share."));
+    }, { once: true });
+    overlay?.addEventListener("click", (event) => {
+      if (event.target === overlay) {
+        reject(new Error("Invoice remains locked."));
+      }
+    }, { once: true });
+  });
   const refreshed = await access.getInvoiceStatus(String(invoiceId));
   if (refreshed?.unlocked !== true && refreshed?.legacy !== true) {
-    throw new Error("Payment is not yet verified. Please try again after confirmation.");
+    throw new Error("Payment is not yet verified. Please try again.");
   }
+  return true;
 }
 async function createPdf() {
   const invoice = byId("invoice");
-  if (!invoice || !invoice.innerText.trim()) throw new Error("Invoice preview is empty. Open Preview and try again.");
+  if (!invoice || !invoice.innerText.trim()) {
+    throw new Error("Invoice preview is empty. Open Preview and try again.");
+  }
   const canvas = await (0, import_html2canvas.default)(invoice, {
     scale: Math.min(2, window.devicePixelRatio || 2),
     backgroundColor: "#ffffff",
@@ -36196,7 +36318,12 @@ async function createPdf() {
     logging: false,
     windowWidth: Math.max(invoice.scrollWidth, invoice.clientWidth)
   });
-  const pdf = new E({ orientation: "portrait", unit: "mm", format: "a4", compress: true });
+  const pdf = new E({
+    orientation: "portrait",
+    unit: "mm",
+    format: "a4",
+    compress: true
+  });
   const image = canvas.toDataURL("image/jpeg", 0.94);
   const pageWidth = 190;
   const pageHeight = 277;
@@ -36205,12 +36332,24 @@ async function createPdf() {
   let offset = 0;
   while (remaining > 0) {
     if (offset > 0) pdf.addPage();
-    pdf.addImage(image, "JPEG", 10, 10 - offset, pageWidth, imageHeight, void 0, "FAST");
+    pdf.addImage(
+      image,
+      "JPEG",
+      10,
+      10 - offset,
+      pageWidth,
+      imageHeight,
+      void 0,
+      "FAST"
+    );
     remaining -= pageHeight;
     offset += pageHeight;
   }
   const invoiceNo = safeName(byId("no")?.value);
-  return { pdf, fileName: `${invoiceNo}.pdf` };
+  return {
+    pdf,
+    fileName: `${invoiceNo}.pdf`
+  };
 }
 function toBase64(pdf) {
   return pdf.output("datauristring").split(",")[1];
@@ -36227,7 +36366,7 @@ byId("pdf")?.addEventListener("click", async (event) => {
   const button = event.currentTarget;
   const original = button.textContent;
   button.disabled = true;
-  button.textContent = "Checking access\u2026";
+  button.textContent = "Checking invoice access\u2026";
   try {
     await ensureInvoiceUnlocked();
     button.textContent = "Creating PDF\u2026";
@@ -36240,7 +36379,9 @@ byId("pdf")?.addEventListener("click", async (event) => {
     }
   } catch (error) {
     console.error("Invoice PDF download failed:", error);
-    alert(`PDF download failed: ${error?.message || error}`);
+    if (!String(error?.message || "").includes("remains locked")) {
+      alert(error?.message || "PDF download failed.");
+    }
   } finally {
     button.disabled = false;
     button.textContent = original;
@@ -36250,7 +36391,7 @@ byId("share")?.addEventListener("click", async (event) => {
   const button = event.currentTarget;
   const original = button.textContent;
   button.disabled = true;
-  button.textContent = "Checking access\u2026";
+  button.textContent = "Checking invoice access\u2026";
   try {
     await ensureInvoiceUnlocked();
     button.textContent = "Preparing PDF\u2026";
@@ -36264,18 +36405,28 @@ byId("share")?.addEventListener("click", async (event) => {
         dialogTitle: "Share invoice PDF"
       });
     } else {
-      const file = new File([pdf.output("blob")], fileName, { type: "application/pdf" });
+      const file = new File(
+        [pdf.output("blob")],
+        fileName,
+        { type: "application/pdf" }
+      );
       if (navigator.canShare?.({ files: [file] })) {
-        await navigator.share({ files: [file], title: fileName, text: "Please find the invoice PDF attached." });
+        await navigator.share({
+          files: [file],
+          title: fileName,
+          text: "Please find the invoice PDF attached."
+        });
       } else {
         pdf.save(fileName);
-        alert("File sharing is not supported here. The PDF was downloaded instead.");
+        alert("Sharing is not supported here. PDF downloaded instead.");
       }
     }
   } catch (error) {
     if (error?.name !== "AbortError") {
-      console.error("Invoice PDF sharing failed:", error);
-      alert(`Sharing failed: ${error?.message || error}`);
+      console.error("Invoice sharing failed:", error);
+      if (!String(error?.message || "").includes("remains locked")) {
+        alert(error?.message || "Sharing failed.");
+      }
     }
   } finally {
     button.disabled = false;
