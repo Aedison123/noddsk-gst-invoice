@@ -710,6 +710,153 @@ app.post("/razorpay-callback", async (req, res) => {
   }
 });
 
+// ================= ADMIN NOTIFICATION API =================
+
+// This middleware must run after authenticate so req.user is available.
+function requireAdmin(req, res, next) {
+  if (req.user?.admin !== true) {
+    return res.status(403).json({ error: "Admin access required" });
+  }
+  return next();
+}
+
+// Send a push notification to all registered devices or selected users.
+app.post(
+  "/admin/send-notification",
+  authenticate,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
+      const body = typeof req.body.body === "string" ? req.body.body.trim() : "";
+      const target = req.body.target;
+      const userIds = req.body.userIds;
+
+      if (!title || !body || title.length > 100 || body.length > 500) {
+        return res.status(400).json({
+          error: "Title is required (max 100 characters) and message is required (max 500 characters)"
+        });
+      }
+
+      if (target !== "all" && target !== "selected") {
+        return res.status(400).json({ error: "Target must be 'all' or 'selected'" });
+      }
+
+      let tokenDocs = [];
+
+      if (target === "all") {
+        const snapshot = await db.collectionGroup("fcmTokens").get();
+        tokenDocs = snapshot.docs;
+      } else {
+        if (
+          !Array.isArray(userIds) ||
+          userIds.length < 1 ||
+          userIds.length > 100 ||
+          userIds.some(uid => typeof uid !== "string" || !uid.trim())
+        ) {
+          return res.status(400).json({
+            error: "Provide between 1 and 100 valid user IDs"
+          });
+        }
+
+        const uniqueUserIds = [...new Set(userIds)];
+        const userTokenSnapshots = await Promise.all(
+          uniqueUserIds.map(uid =>
+            db.collection("users").doc(uid).collection("fcmTokens").get()
+          )
+        );
+        tokenDocs = userTokenSnapshots.flatMap(snapshot => snapshot.docs);
+      }
+
+      // Remove empty values and duplicate FCM tokens before sending.
+      const tokens = [...new Set(
+        tokenDocs
+          .map(tokenDoc => tokenDoc.data().token)
+          .filter(token => typeof token === "string" && token.trim())
+      )];
+
+      if (tokens.length === 0) {
+        return res.status(404).json({ error: "No registered devices found" });
+      }
+
+      const historyRef = db.collection("notifications").doc();
+      let successCount = 0;
+      let failureCount = 0;
+
+      // Firebase Admin supports up to 500 registration tokens per multicast call.
+      for (let i = 0; i < tokens.length; i += 500) {
+        const batchTokens = tokens.slice(i, i + 500);
+        const result = await admin.messaging().sendEachForMulticast({
+          tokens: batchTokens,
+          notification: { title, body },
+          data: {
+            type: "announcement",
+            notificationId: historyRef.id
+          },
+          android: {
+            priority: "high",
+            notification: { channelId: "default" }
+          }
+        });
+
+        successCount += result.successCount;
+        failureCount += result.failureCount;
+      }
+
+      await historyRef.set({
+        title,
+        body,
+        target,
+        selectedUserCount: target === "selected" ? [...new Set(userIds)].length : null,
+        sentBy: req.user.uid,
+        totalDevices: tokens.length,
+        successCount,
+        failureCount,
+        sentAt: FieldValue.serverTimestamp()
+      });
+
+      return res.json({
+        success: true,
+        totalDevices: tokens.length,
+        successCount,
+        failureCount,
+        notificationId: historyRef.id
+      });
+    } catch (error) {
+      console.error("Admin notification send failed:", error);
+      return res.status(500).json({ error: "Notification sending failed" });
+    }
+  }
+);
+
+// Return the latest 50 notifications for the admin dashboard.
+app.get(
+  "/admin/notification-history",
+  authenticate,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const snapshot = await db
+        .collection("notifications")
+        .orderBy("sentAt", "desc")
+        .limit(50)
+        .get();
+
+      const history = snapshot.docs.map(notificationDoc => ({
+        id: notificationDoc.id,
+        ...notificationDoc.data()
+      }));
+
+      return res.json({ success: true, history });
+    } catch (error) {
+      console.error("Admin notification history failed:", error);
+      return res.status(500).json({ error: "Unable to load notification history" });
+    }
+  }
+);
+
+// ================= END ADMIN NOTIFICATION API =================
+
 app.listen(process.env.PORT || 3000, () => {
   console.log("NodDesk Payment Backend started");
 });
