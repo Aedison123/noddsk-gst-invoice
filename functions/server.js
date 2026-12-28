@@ -865,6 +865,99 @@ app.get(
 
 // ================= END ADMIN NOTIFICATION API =================
 
+
+// ================= SHOP CREATION API =================
+
+app.post("/api/shops/create", authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const shopName = typeof req.body.shopName === "string"
+      ? req.body.shopName.trim()
+      : "";
+
+    if (shopName.length < 2 || shopName.length > 80) {
+      return res.status(400).json({
+        error: "Shop name must be between 2 and 80 characters"
+      });
+    }
+
+    const userRef = db.collection("users").doc(uid);
+    const shopRef = db.collection("shops").doc();
+    const memberRef = shopRef.collection("members").doc(uid);
+
+    const result = await db.runTransaction(async (transaction) => {
+      const userSnap = await transaction.get(userRef);
+
+      if (!userSnap.exists) {
+        throw new Error("USER_PROFILE_NOT_FOUND");
+      }
+
+      const userData = userSnap.data();
+
+      if (userData.shopId) {
+        return {
+          alreadyExists: true,
+          shopId: userData.shopId
+        };
+      }
+
+      const now = FieldValue.serverTimestamp();
+
+      transaction.create(shopRef, {
+        name: shopName,
+        ownerUid: uid,
+        createdAt: now,
+        updatedAt: now
+      });
+
+      transaction.create(memberRef, {
+        role: "owner",
+        status: "active",
+        joinedAt: now
+      });
+
+      transaction.update(userRef, {
+        shopId: shopRef.id
+      });
+
+      return {
+        alreadyExists: false,
+        shopId: shopRef.id
+      };
+    });
+
+    if (result.alreadyExists) {
+      return res.status(409).json({
+        error: "This account already has a shop",
+        shopId: result.shopId
+      });
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: "Shop created successfully",
+      shopId: result.shopId
+    });
+
+  } catch (error) {
+    if (error.message === "USER_PROFILE_NOT_FOUND") {
+      return res.status(404).json({
+        error: "User profile not found"
+      });
+    }
+
+    console.error("Shop creation failed:", error);
+
+    return res.status(500).json({
+      error: "Unable to create shop"
+    });
+  }
+});
+
+// ================= END SHOP CREATION API =================
+
+
 app.listen(process.env.PORT || 3000, () => {
   console.log("NodDesk Payment Backend started");
 });
+
