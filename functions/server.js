@@ -1017,122 +1017,278 @@ function metaLeadFields(fieldData = []) {
   };
 }
 async function receiveMetaLead({pageId, leadgenId, formId, adId, adgroupId, createdTime}) {
-  const pageRef = db.collection('metaPageSubscriptions').doc(String(pageId));
-  const pageSnap = await pageRef.get();
-  if (!pageSnap.exists) return { skipped: true, reason: 'Page is not connected' };
-  const mapping = pageSnap.data();
-  const integration = await getMetaIntegration(mapping.shopId);
-  const allowedForms = integration.data.selectedForms || [];
-  if (!allowedForms.length || !allowedForms.includes(String(formId))) return { skipped: true, reason: 'Form not selected' };
-  const token = metaDecrypt(mapping.pageTokenEncrypted);
-  const lead = await metaFetch(String(leadgenId), { fields: 'id,created_time,field_data,form_id,ad_id,adset_id,campaign_id', access_token: token });
-  const fields = metaLeadFields(lead.field_data || []);
-  const leadRef = db.collection('shops').doc(mapping.shopId).collection('leads').doc(`meta_${String(leadgenId)}`);
-  await db.runTransaction(async tx => {
-    const existing = await tx.get(leadRef);
-    if (existing.exists) return;
-    tx.create(leadRef, {
-      ...fields,
-      source: 'Facebook Ads',
-      metaLeadId: String(leadgenId),
-      metaPageId: String(pageId),
-      metaFormId: String(formId || lead.form_id || ''),
-      metaAdId: String(adId || lead.ad_id || ''),
-      metaAdsetId: String(adgroupId || lead.adset_id || lead.adset_id || ''),
-      metaCampaignId: String(lead.campaign_id || ''),
-      metaCreatedTime: lead.created_time || createdTime || null,
-      createdBy: 'meta-integration',
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp()
+  // One Meta Page can be connected to more than one QKBILL workspace.
+  // Keep one mapping per (Page, workspace), never a global pageId -> shopId mapping.
+  const mappingsSnap = await db.collection('metaPageSubscriptions')
+    .where('pageId', '==', String(pageId)).get();
+  if (mappingsSnap.empty) return { skipped: true, reason: 'Page is not connected' };
+
+  const outcomes = [];
+  for (const mappingDoc of mappingsSnap.docs) {
+    const mapping = mappingDoc.data();
+    const formKey = String(formId || '');
+    if (!mapping.enabled || !Array.isArray(mapping.selectedForms) ||
+        !mapping.selectedForms.includes(formKey)) continue;
+
+    const token = metaDecrypt(mapping.pageTokenEncrypted);
+    const lead = await metaFetch(String(leadgenId), {
+      fields: 'id,created_time,field_data,form_id,ad_id,adset_id,campaign_id',
+      access_token: token
     });
-  });
-  return { received: true };
+    const fields = metaLeadFields(lead.field_data || []);
+    const leadRef = db.collection('shops').doc(mapping.shopId)
+      .collection('leads').doc(`meta_${String(leadgenId)}`);
+
+    await db.runTransaction(async tx => {
+      const existing = await tx.get(leadRef);
+      if (existing.exists) return;
+      tx.create(leadRef, {
+        ...fields,
+        source: 'Facebook Ads',
+        metaLeadId: String(leadgenId),
+        metaPageId: String(pageId),
+        metaPageName: mapping.pageName || '',
+        metaFormId: String(formId || lead.form_id || ''),
+        metaAdId: String(adId || lead.ad_id || ''),
+        metaAdsetId: String(adgroupId || lead.adset_id || ''),
+        metaCampaignId: String(lead.campaign_id || ''),
+        metaCreatedTime: lead.created_time || createdTime || null,
+        createdBy: 'meta-integration',
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
+      });
+    });
+    outcomes.push({ shopId: mapping.shopId, received: true });
+  }
+  return { outcomes };
 }
 
 app.get('/api/meta/connect', authenticate, async (req, res) => {
   try {
-    if (!process.env.META_APP_ID || !process.env.META_APP_SECRET || !META_VERIFY_TOKEN) return res.status(503).json({ error: 'Meta integration is not configured on the backend' });
+    if (!process.env.META_APP_ID || !process.env.META_APP_SECRET ||
+        !META_VERIFY_TOKEN || !process.env.META_TOKEN_ENCRYPTION_KEY) {
+      return res.status(503).json({ error: 'QKBILL Meta integration is being configured. Please try again later.' });
+    }
     const shopId = await getUserShop(req.user.uid);
-    const state = crypto.randomBytes(24).toString('hex');
-    await db.collection('metaOAuthStates').doc(state).set({ uid: req.user.uid, shopId, createdAt: Timestamp.now(), expiresAt: Timestamp.fromDate(new Date(Date.now()+10*60*1000)) });
-    const params = new URLSearchParams({ client_id: process.env.META_APP_ID, redirect_uri: META_REDIRECT_URI, state, response_type: 'code', scope: 'pages_show_list,pages_read_engagement,pages_manage_metadata,pages_manage_ads,leads_retrieval,ads_management' });
+    const state = crypto.randomBytes(32).toString('hex');
+    await db.collection('metaOAuthStates').doc(state).set({
+      uid: req.user.uid, shopId, createdAt: Timestamp.now(),
+      expiresAt: Timestamp.fromDate(new Date(Date.now() + 10 * 60 * 1000))
+    });
+    const params = new URLSearchParams({
+      client_id: process.env.META_APP_ID,
+      redirect_uri: META_REDIRECT_URI,
+      state,
+      response_type: 'code',
+      scope: 'pages_show_list,pages_read_engagement,pages_manage_metadata,leads_retrieval'
+    });
     res.json({ authUrl: `https://www.facebook.com/${META_GRAPH_VERSION}/dialog/oauth?${params.toString()}` });
-  } catch (error) { console.error('Meta connect init failed:', error); res.status(400).json({ error: error.message }); }
+  } catch (error) {
+    console.error('Meta connect init failed:', error);
+    res.status(400).json({ error: error.message });
+  }
 });
 
 app.get('/api/meta/callback', async (req, res) => {
+  const crmUrl = 'https://nodbilling.web.app/crm.html';
   try {
     const { code, state, error: oauthError } = req.query;
-    if (oauthError) return res.redirect('https://nodbilling.web.app/crm.html?meta=denied');
+    if (oauthError) return res.redirect(`${crmUrl}?meta=denied`);
     if (!code || !state) return res.status(400).send('Missing Meta OAuth code or state');
+
     const stateRef = db.collection('metaOAuthStates').doc(String(state));
     const stateSnap = await stateRef.get();
-    if (!stateSnap.exists || stateSnap.data().expiresAt.toDate() < new Date()) return res.status(400).send('OAuth state expired. Please connect again.');
-    const { uid, shopId } = stateSnap.data();
-    await stateRef.delete();
-    const tokenData = await metaFetch('oauth/access_token', { client_id: process.env.META_APP_ID, client_secret: process.env.META_APP_SECRET, redirect_uri: META_REDIRECT_URI, code: String(code) });
-    const longData = await metaFetch('oauth/access_token', { grant_type: 'fb_exchange_token', client_id: process.env.META_APP_ID, client_secret: process.env.META_APP_SECRET, fb_exchange_token: tokenData.access_token });
-    const userToken = longData.access_token || tokenData.access_token;
-    const pagesData = await metaFetch('me/accounts', { fields: 'id,name,access_token,tasks,instagram_business_account{id,username}', limit: 100, access_token: userToken });
-    const pages = (pagesData.data || []).map(page => ({ id: String(page.id), name: page.name, pageTokenEncrypted: metaEncrypt(page.access_token), instagram: page.instagram_business_account || null, tasks: page.tasks || [] }));
-    const { ref } = await getMetaIntegration(shopId);
-    await ref.set({ connected: true, connectedBy: uid, connectedAt: FieldValue.serverTimestamp(), pages, selectedPageIds: [], selectedForms: [], updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    return res.redirect('https://nodbilling.web.app/crm.html?meta=connected');
-  } catch (error) { console.error('Meta OAuth callback failed:', error); return res.redirect('https://nodbilling.web.app/crm.html?meta=error'); }
-});
-
-app.get('/api/meta/status', authenticate, async (req,res) => {
-  try { const shopId=await getUserShop(req.user.uid); const {data}=await getMetaIntegration(shopId); res.json({connected:!!data.connected,pages:(data.pages||[]).map(p=>({id:p.id,name:p.name,instagram:p.instagram||null,selected:(data.selectedPageIds||[]).includes(p.id)})),selectedForms:data.selectedForms||[]}); }
-  catch(e){res.status(400).json({error:e.message});}
-});
-
-app.get('/api/meta/forms', authenticate, async (req,res) => {
-  try {
-    const shopId=await getUserShop(req.user.uid); const {data}=await getMetaIntegration(shopId);
-    const page=(data.pages||[]).find(p=>p.id===String(req.query.pageId)); if(!page) return res.status(404).json({error:'Connected Page not found'});
-    const result=await metaFetch(`${page.id}/leadgen_forms`,{fields:'id,name,status,leads_count,locale,created_time',limit:100,access_token:metaDecrypt(page.pageTokenEncrypted)});
-    res.json({forms:(result.data||[]).map(f=>({id:String(f.id),name:f.name,status:f.status,leadsCount:f.leads_count||0,createdTime:f.created_time||null}))});
-  } catch(e){console.error('Meta forms fetch failed:',e);res.status(400).json({error:e.message});}
-});
-
-app.post('/api/meta/select', authenticate, async (req,res) => {
-  try {
-    const shopId=await getUserShop(req.user.uid); const {data,ref}=await getMetaIntegration(shopId);
-    const pageIds=Array.isArray(req.body.pageIds)?req.body.pageIds.map(String):[];
-    const formIds=Array.isArray(req.body.formIds)?req.body.formIds.map(String):[];
-    if(!formIds.length) return res.status(400).json({error:'Select at least one Lead Form to sync'});
-    const pages=(data.pages||[]).filter(p=>pageIds.includes(p.id));
-    if(!pages.length) return res.status(400).json({error:'Select at least one connected Facebook Page'});
-    for(const page of pages){
-      const token=metaDecrypt(page.pageTokenEncrypted);
-      await metaFetch(`${page.id}/subscribed_apps`,{subscribed_fields:'leadgen',access_token:token},'POST');
-      await db.collection('metaPageSubscriptions').doc(page.id).set({shopId,pageTokenEncrypted:page.pageTokenEncrypted,pageName:page.name,connectedBy:req.user.uid,updatedAt:FieldValue.serverTimestamp()},{merge:true});
+    if (!stateSnap.exists) return res.status(400).send('OAuth state is invalid or already used.');
+    const stateData = stateSnap.data();
+    if (!stateData.expiresAt || stateData.expiresAt.toDate() < new Date()) {
+      await stateRef.delete();
+      return res.status(400).send('OAuth state expired. Please connect again.');
     }
-    await ref.set({selectedPageIds:pageIds,selectedForms:formIds,updatedAt:FieldValue.serverTimestamp()},{merge:true});
-    res.json({success:true,message:'Meta Pages subscribed. New form leads will sync automatically.'});
-  }catch(e){console.error('Meta page subscription failed:',e);res.status(400).json({error:e.message});}
+    const { uid, shopId } = stateData;
+    await stateRef.delete();
+
+    const tokenData = await metaFetch('oauth/access_token', {
+      client_id: process.env.META_APP_ID,
+      client_secret: process.env.META_APP_SECRET,
+      redirect_uri: META_REDIRECT_URI,
+      code: String(code)
+    });
+    const longData = await metaFetch('oauth/access_token', {
+      grant_type: 'fb_exchange_token',
+      client_id: process.env.META_APP_ID,
+      client_secret: process.env.META_APP_SECRET,
+      fb_exchange_token: tokenData.access_token
+    });
+    const userToken = longData.access_token || tokenData.access_token;
+    const pagesData = await metaFetch('me/accounts', {
+      fields: 'id,name,access_token,tasks,instagram_business_account{id,username}',
+      limit: 100,
+      access_token: userToken
+    });
+    const pages = (pagesData.data || []).filter(p => p.id && p.access_token).map(page => ({
+      id: String(page.id),
+      name: page.name || 'Facebook Page',
+      pageTokenEncrypted: metaEncrypt(page.access_token),
+      instagram: page.instagram_business_account || null,
+      tasks: page.tasks || []
+    }));
+    const { ref, data: oldData } = await getMetaIntegration(shopId);
+    await ref.set({
+      connected: true,
+      connectedBy: uid,
+      connectedAt: FieldValue.serverTimestamp(),
+      pages,
+      selectedPageIds: oldData.selectedPageIds || [],
+      selectedForms: oldData.selectedForms || [],
+      updatedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
+    return res.redirect(`${crmUrl}?meta=connected`);
+  } catch (error) {
+    console.error('Meta OAuth callback failed:', error);
+    return res.redirect(`${crmUrl}?meta=error`);
+  }
 });
 
-app.get('/api/meta/webhook', (req,res) => {
-  if(req.query['hub.mode']==='subscribe' && req.query['hub.verify_token']===META_VERIFY_TOKEN) return res.status(200).send(req.query['hub.challenge']);
+app.get('/api/meta/status', authenticate, async (req, res) => {
+  try {
+    const shopId = await getUserShop(req.user.uid);
+    const { data } = await getMetaIntegration(shopId);
+    res.json({
+      configured: !!process.env.META_APP_ID,
+      connected: !!data.connected,
+      pages: (data.pages || []).map(p => ({
+        id: p.id, name: p.name, instagram: p.instagram || null,
+        selected: (data.selectedPageIds || []).includes(p.id)
+      })),
+      selectedForms: data.selectedForms || []
+    });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get('/api/meta/forms', authenticate, async (req, res) => {
+  try {
+    const shopId = await getUserShop(req.user.uid);
+    const { data } = await getMetaIntegration(shopId);
+    const page = (data.pages || []).find(p => p.id === String(req.query.pageId));
+    if (!page) return res.status(404).json({ error: 'Connected Page not found for this workspace.' });
+    const result = await metaFetch(`${page.id}/leadgen_forms`, {
+      fields: 'id,name,status,leads_count,locale,created_time',
+      limit: 100,
+      access_token: metaDecrypt(page.pageTokenEncrypted)
+    });
+    res.json({
+      forms: (result.data || []).map(f => ({
+        id: String(f.id), name: f.name, status: f.status,
+        leadsCount: f.leads_count || 0, createdTime: f.created_time || null
+      }))
+    });
+  } catch (e) {
+    console.error('Meta forms fetch failed:', e);
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/meta/select', authenticate, async (req, res) => {
+  try {
+    const shopId = await getUserShop(req.user.uid);
+    const { data, ref } = await getMetaIntegration(shopId);
+    const pageIds = [...new Set((Array.isArray(req.body.pageIds) ? req.body.pageIds : []).map(String))];
+    const formIds = [...new Set((Array.isArray(req.body.formIds) ? req.body.formIds : []).map(String))];
+    if (!pageIds.length) return res.status(400).json({ error: 'Select at least one Facebook Page.' });
+    if (!formIds.length) return res.status(400).json({ error: 'Select at least one Lead Form.' });
+
+    const pages = (data.pages || []).filter(p => pageIds.includes(p.id));
+    if (pages.length !== pageIds.length) return res.status(400).json({ error: 'One or more Pages do not belong to this workspace.' });
+
+    // Verify every selected form belongs to one of the selected Pages.
+    const verifiedFormsByPage = {};
+    for (const page of pages) {
+      const token = metaDecrypt(page.pageTokenEncrypted);
+      const formsResult = await metaFetch(`${page.id}/leadgen_forms`, {
+        fields: 'id,status', limit: 100, access_token: token
+      });
+      verifiedFormsByPage[page.id] = (formsResult.data || []).map(f => String(f.id));
+    }
+    const selectedPageFormIds = new Set(Object.values(verifiedFormsByPage).flat());
+    const invalid = formIds.filter(id => !selectedPageFormIds.has(id));
+    if (invalid.length) return res.status(400).json({ error: 'A selected Lead Form does not belong to the selected Pages. Refresh forms and try again.' });
+
+    // Subscribe the QKBILL central Meta app to each selected Page.
+    for (const page of pages) {
+      const token = metaDecrypt(page.pageTokenEncrypted);
+      await metaFetch(`${page.id}/subscribed_apps`, {
+        subscribed_fields: 'leadgen', access_token: token
+      }, 'POST');
+      const pageFormIds = formIds.filter(id => verifiedFormsByPage[page.id].includes(id));
+      const mappingId = `${page.id}_${shopId}`;
+      await db.collection('metaPageSubscriptions').doc(mappingId).set({
+        pageId: page.id, shopId, pageTokenEncrypted: page.pageTokenEncrypted,
+        pageName: page.name, selectedForms: pageFormIds, enabled: true,
+        connectedBy: req.user.uid, updatedAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+    }
+
+    // Disable old workspace mappings that are no longer selected.
+    const existingMappings = await db.collection('metaPageSubscriptions')
+      .where('shopId', '==', shopId).get();
+    const batch = db.batch();
+    existingMappings.docs.forEach(d => {
+      if (!pageIds.includes(d.data().pageId)) batch.set(d.ref, {
+        enabled: false, updatedAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+    });
+    await batch.commit();
+
+    await ref.set({
+      selectedPageIds: pageIds, selectedForms: formIds,
+      updatedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
+
+    res.json({ success: true, message: 'Meta connected. New leads from selected forms will sync automatically.' });
+  } catch (e) {
+    console.error('Meta page subscription failed:', e);
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get('/api/meta/webhook', (req, res) => {
+  if (req.query['hub.mode'] === 'subscribe' &&
+      req.query['hub.verify_token'] === META_VERIFY_TOKEN) {
+    return res.status(200).send(req.query['hub.challenge']);
+  }
   return res.sendStatus(403);
 });
-app.post('/api/meta/webhook', async (req,res) => {
+
+app.post('/api/meta/webhook', async (req, res) => {
   try {
-    const signature=req.get('x-hub-signature-256')||'';
-    const raw=req.rawBody;
-    if(!process.env.META_APP_SECRET || !raw || !signature.startsWith('sha256=')) return res.sendStatus(401);
-    const expected='sha256='+crypto.createHmac('sha256',process.env.META_APP_SECRET).update(raw).digest('hex');
-    const a=Buffer.from(signature),b=Buffer.from(expected);
-    if(a.length!==b.length || !crypto.timingSafeEqual(a,b)) return res.sendStatus(401);
-    res.sendStatus(200);
-    if(req.body?.object!=='page') return;
-    for(const entry of (req.body.entry||[])) for(const change of (entry.changes||[])) {
-      if(change.field!=='leadgen') continue;
-      const v=change.value||{};
-      receiveMetaLead({pageId:entry.id,leadgenId:v.leadgen_id,formId:v.form_id,adId:v.ad_id,adgroupId:v.adgroup_id,createdTime:v.created_time}).catch(err=>console.error('Meta lead sync failed:',err));
+    const signature = req.get('x-hub-signature-256') || '';
+    const raw = req.rawBody;
+    if (!process.env.META_APP_SECRET || !raw || !signature.startsWith('sha256=')) {
+      return res.sendStatus(401);
     }
-  } catch(error){console.error('Meta webhook failed:',error); if(!res.headersSent)res.sendStatus(500);}
+    const expected = 'sha256=' + crypto.createHmac('sha256', process.env.META_APP_SECRET).update(raw).digest('hex');
+    const a = Buffer.from(signature);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(401);
+
+    res.sendStatus(200);
+    if (req.body?.object !== 'page') return;
+    for (const entry of (req.body.entry || [])) {
+      for (const change of (entry.changes || [])) {
+        if (change.field !== 'leadgen') continue;
+        const v = change.value || {};
+        receiveMetaLead({
+          pageId: entry.id, leadgenId: v.leadgen_id, formId: v.form_id,
+          adId: v.ad_id, adgroupId: v.adgroup_id, createdTime: v.created_time
+        }).catch(err => console.error('Meta lead sync failed:', err));
+      }
+    }
+  } catch (error) {
+    console.error('Meta webhook failed:', error);
+    if (!res.headersSent) res.sendStatus(500);
+  }
 });
 // ================= END META LEAD ADS INTEGRATION =================
 
