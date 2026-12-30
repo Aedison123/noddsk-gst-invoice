@@ -1473,8 +1473,8 @@ app.get("/api/crm/staff", authenticate, crmAuthenticate,
   }
 );
 
-// Create a Firebase Authentication account and workspace membership.
-// The response contains a password-setup link; this endpoint does not send email.
+// Create a Firebase Authentication account with an admin-set initial password.
+// Passwords are handled only by Firebase Authentication and are never stored in Firestore.
 app.post("/api/crm/staff/create", authenticate, crmAuthenticate,
   crmRequireRoles("owner", "admin"), async (req, res) => {
     let createdAuthUser = null;
@@ -1483,10 +1483,12 @@ app.post("/api/crm/staff/create", authenticate, crmAuthenticate,
       const displayName = crmCleanString(req.body.displayName, 120);
       const phone = crmCleanString(req.body.phone, 30);
       const department = crmCleanString(req.body.department, 80);
-      const role = String(req.body.role || "sales_executive").toLowerCase().replace(/[\s-]+/g, "_");
+      const password = typeof req.body.password === "string" ? req.body.password : "";
+      const role = String(req.body.role || "sales_executive").toLowerCase().replace(/[\\s-]+/g, "_");
 
       if (!CRM_EMAIL_RE.test(email)) return res.status(400).json({ error: "Enter a valid employee email" });
       if (displayName.length < 2) return res.status(400).json({ error: "Employee name must contain at least 2 characters" });
+      if (password.length < 8 || password.length > 128) return res.status(400).json({ error: "Password must be between 8 and 128 characters" });
       if (!CRM_ROLES.has(role) || role === "owner" || role === "admin") {
         return res.status(400).json({ error: "Choose a permitted employee role" });
       }
@@ -1495,6 +1497,7 @@ app.post("/api/crm/staff/create", authenticate, crmAuthenticate,
       try {
         authUser = await admin.auth().createUser({
           email,
+          password,
           displayName,
           disabled: false
         });
@@ -1540,27 +1543,11 @@ app.post("/api/crm/staff/create", authenticate, crmAuthenticate,
       }, { merge: true });
       await batch.commit();
 
-      let passwordSetupLink = null;
-      let setupLinkWarning = null;
-      try {
-        passwordSetupLink = await admin.auth().generatePasswordResetLink(email, {
-          url: "https://nodbilling.web.app/",
-          handleCodeInApp: false
-        });
-      } catch (linkError) {
-        console.error("Employee password setup link generation failed:", linkError);
-        setupLinkWarning = "Account created, but the password setup link could not be generated. Use Firebase Authentication password reset.";
-      }
-
       return res.status(201).json({
         success: true,
         uid,
         email,
-        passwordSetupLink,
-        message: passwordSetupLink
-          ? "Employee account created. Share the password setup link with the employee securely."
-          : "Employee account created.",
-        warning: setupLinkWarning
+        message: "Employee account created with the admin-set initial password."
       });
     } catch (error) {
       if (createdAuthUser?.uid) {
@@ -1572,7 +1559,7 @@ app.post("/api/crm/staff/create", authenticate, crmAuthenticate,
   }
 );
 
-// Update non-security profile fields and role.
+// Update employee profile and optionally set a new password through Firebase Authentication.
 app.post("/api/crm/staff/update", authenticate, crmAuthenticate,
   crmRequireRoles("owner", "admin"), async (req, res) => {
     try {
@@ -1596,13 +1583,24 @@ app.post("/api/crm/staff/update", authenticate, crmAuthenticate,
       }
       if (req.body.phone !== undefined) updates.phone = crmCleanString(req.body.phone, 30);
       if (req.body.department !== undefined) updates.department = crmCleanString(req.body.department, 80);
+
+      const newPassword = typeof req.body.password === "string" ? req.body.password : "";
+      if (newPassword && (newPassword.length < 8 || newPassword.length > 128)) {
+        return res.status(400).json({ error: "New password must be between 8 and 128 characters" });
+      }
+
       if (req.body.role !== undefined) {
-        const role = String(req.body.role).toLowerCase().replace(/[\s-]+/g, "_");
+        const role = String(req.body.role).toLowerCase().replace(/[\\s-]+/g, "_");
         if (!CRM_ROLES.has(role) || role === "owner" || role === "admin") {
           return res.status(400).json({ error: "Invalid employee role" });
         }
         updates.role = role;
       }
+
+      const authUpdates = {};
+      if (updates.displayName !== undefined) authUpdates.displayName = updates.displayName;
+      if (newPassword) authUpdates.password = newPassword;
+      if (Object.keys(authUpdates).length) await admin.auth().updateUser(uid, authUpdates);
 
       const batch = db.batch();
       batch.set(refs.memberRef, updates, { merge: true });
@@ -1612,16 +1610,17 @@ app.post("/api/crm/staff/update", authenticate, crmAuthenticate,
       }
       await batch.commit();
 
-      if (updates.displayName !== undefined) {
-        await admin.auth().updateUser(uid, { displayName: updates.displayName });
-      }
-      return res.json({ success: true, message: "Employee updated" });
+      return res.json({
+        success: true,
+        message: newPassword ? "Employee details and password updated" : "Employee updated"
+      });
     } catch (error) {
       console.error("CRM staff update failed:", error);
       return res.status(500).json({ error: "Unable to update employee" });
     }
   }
 );
+
 
 // Deactivate login and membership, then redistribute that employee's pending leads.
 app.post("/api/crm/staff/deactivate", authenticate, crmAuthenticate,
