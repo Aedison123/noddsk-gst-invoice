@@ -1058,6 +1058,21 @@ async function receiveMetaLead({pageId, leadgenId, formId, adId, adgroupId, crea
         updatedAt: FieldValue.serverTimestamp()
       });
     });
+
+    // Newly imported Meta leads are automatically routed by round robin.
+    const savedLead = await leadRef.get();
+    if (savedLead.exists && !savedLead.data().assignedTo) {
+      const activeSales = await crmGetActiveSalesStaff(mapping.shopId);
+      if (activeSales.length) {
+        await crmAssignOneLead({
+          shopId: mapping.shopId,
+          leadId: leadRef.id,
+          assignedBy: 'system:round_robin',
+          method: 'round_robin',
+          salesStaff: activeSales
+        });
+      }
+    }
     outcomes.push({ shopId: mapping.shopId, received: true });
   }
   return { outcomes };
@@ -1293,7 +1308,458 @@ app.post('/api/meta/webhook', async (req, res) => {
 // ================= END META LEAD ADS INTEGRATION =================
 
 
+
+// ================= CRM STAFF & LEAD ASSIGNMENT API =================
+// CRM membership is authoritative at shops/{shopId}/members/{uid}.
+// Never create Firebase Auth users from the browser; use these Admin SDK routes.
+
+const CRM_ROLES = new Set([
+  "owner", "admin", "manager", "sales_executive", "telecaller", "accountant"
+]);
+const CRM_SALES_ROLES = new Set(["sales_executive", "telecaller"]);
+const CRM_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function crmCleanString(value, max = 120) {
+  return typeof value === "string" ? value.trim().slice(0, max) : "";
+}
+
+function crmRole(member) {
+  return String(member?.role || "member").toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+async function getCrmContext(uid) {
+  const userSnap = await db.collection("users").doc(uid).get();
+  const shopId = userSnap.exists ? userSnap.data().shopId : null;
+  if (!shopId) throw new Error("CRM workspace not found");
+
+  const memberRef = db.collection("shops").doc(shopId)
+    .collection("members").doc(uid);
+  const memberSnap = await memberRef.get();
+
+  if (!memberSnap.exists || memberSnap.data().status !== "active") {
+    throw new Error("Active workspace membership required");
+  }
+
+  return {
+    shopId,
+    role: crmRole(memberSnap.data()),
+    member: memberSnap.data(),
+    memberRef
+  };
+}
+
+async function crmAuthenticate(req, res, next) {
+  try {
+    req.crm = await getCrmContext(req.user.uid);
+    return next();
+  } catch (error) {
+    return res.status(403).json({ error: error.message || "CRM access denied" });
+  }
+}
+
+function crmRequireRoles(...roles) {
+  return (req, res, next) => {
+    if (!roles.includes(req.crm?.role)) {
+      return res.status(403).json({ error: "You do not have permission to perform this action" });
+    }
+    return next();
+  };
+}
+
+function crmStaffRefs(shopId, uid) {
+  const shopRef = db.collection("shops").doc(shopId);
+  return {
+    shopRef,
+    memberRef: shopRef.collection("members").doc(uid),
+    teamRef: shopRef.collection("team").doc(uid),
+    userRef: db.collection("users").doc(uid)
+  };
+}
+
+async function crmGetActiveSalesStaff(shopId) {
+  const snapshot = await db.collection("shops").doc(shopId)
+    .collection("members").where("status", "==", "active").get();
+
+  return snapshot.docs
+    .map(doc => ({ uid: doc.id, ...doc.data() }))
+    .filter(member => CRM_SALES_ROLES.has(crmRole(member)))
+    .sort((a, b) => a.uid.localeCompare(b.uid));
+}
+
+async function crmAssignOneLead({ shopId, leadId, assignedTo, assignedBy, method, salesStaff }) {
+  const leadRef = db.collection("shops").doc(shopId).collection("leads").doc(leadId);
+  const cursorRef = db.collection("shops").doc(shopId)
+    .collection("crmMeta").doc("leadAssignment");
+  const historyRef = leadRef.collection("assignmentHistory").doc();
+
+  return db.runTransaction(async tx => {
+    const leadSnap = await tx.get(leadRef);
+    if (!leadSnap.exists) throw new Error(`Lead not found: ${leadId}`);
+
+    // Round-robin from the CRM UI is intended for unassigned leads only.
+    // Check inside the transaction to prevent concurrent requests from
+    // assigning a lead that another request has already claimed.
+    const leadData = leadSnap.data();
+    if (method === "round_robin" && leadData.assignedTo) {
+      return null;
+    }
+
+    let targetUid = assignedTo || "";
+    if (method === "round_robin" || method === "inactive_reassignment") {
+      if (!salesStaff.length) throw new Error("No active Sales Executive or Telecaller is available");
+      const cursorSnap = await tx.get(cursorRef);
+      const lastUid = cursorSnap.exists ? cursorSnap.data().lastAssignedUid : "";
+      let index = salesStaff.findIndex(person => person.uid === lastUid);
+      index = (index + 1) % salesStaff.length;
+      targetUid = salesStaff[index].uid;
+      tx.set(cursorRef, {
+        lastAssignedUid: targetUid,
+        updatedAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+    }
+
+    const target = salesStaff.find(person => person.uid === targetUid);
+    if (!target) throw new Error("Target employee is not an active Sales Executive or Telecaller");
+
+    const targetName = crmCleanString(target.displayName || target.name || target.email || targetUid, 120);
+    const previous = leadSnap.data().assignedTo || null;
+    const assignment = {
+      assignedTo: targetUid,
+      assignedToName: targetName,
+      assignedBy,
+      assignedAt: FieldValue.serverTimestamp(),
+      assignmentMethod: method,
+      updatedAt: FieldValue.serverTimestamp()
+    };
+
+    tx.set(leadRef, assignment, { merge: true });
+    tx.create(historyRef, {
+      leadId,
+      fromUid: previous,
+      toUid: targetUid,
+      assignedBy,
+      method,
+      createdAt: FieldValue.serverTimestamp()
+    });
+
+    return { leadId, assignedTo: targetUid, assignedToName: targetName };
+  });
+}
+
+// List workspace staff. Only Owner/Admin/Manager can view the directory.
+app.get("/api/crm/staff", authenticate, crmAuthenticate,
+  crmRequireRoles("owner", "admin", "manager"), async (req, res) => {
+    try {
+      const snapshot = await db.collection("shops").doc(req.crm.shopId)
+        .collection("members").get();
+      const staff = snapshot.docs.map(doc => {
+        const data = doc.data();
+        return {
+          uid: doc.id,
+          displayName: data.displayName || "",
+          email: data.email || "",
+          phone: data.phone || "",
+          department: data.department || "",
+          role: crmRole(data),
+          status: data.status || "inactive",
+          joinedAt: data.joinedAt || null
+        };
+      });
+      return res.json({ success: true, staff });
+    } catch (error) {
+      console.error("CRM staff list failed:", error);
+      return res.status(500).json({ error: "Unable to load staff" });
+    }
+  }
+);
+
+// Create a Firebase Authentication account and workspace membership.
+// The response contains a password-setup link; this endpoint does not send email.
+app.post("/api/crm/staff/create", authenticate, crmAuthenticate,
+  crmRequireRoles("owner", "admin"), async (req, res) => {
+    let createdAuthUser = null;
+    try {
+      const email = crmCleanString(req.body.email, 254).toLowerCase();
+      const displayName = crmCleanString(req.body.displayName, 120);
+      const phone = crmCleanString(req.body.phone, 30);
+      const department = crmCleanString(req.body.department, 80);
+      const role = String(req.body.role || "sales_executive").toLowerCase().replace(/[\s-]+/g, "_");
+
+      if (!CRM_EMAIL_RE.test(email)) return res.status(400).json({ error: "Enter a valid employee email" });
+      if (displayName.length < 2) return res.status(400).json({ error: "Employee name must contain at least 2 characters" });
+      if (!CRM_ROLES.has(role) || role === "owner" || role === "admin") {
+        return res.status(400).json({ error: "Choose a permitted employee role" });
+      }
+
+      let authUser;
+      try {
+        authUser = await admin.auth().createUser({
+          email,
+          displayName,
+          disabled: false
+        });
+        createdAuthUser = authUser;
+      } catch (error) {
+        if (error.code === "auth/email-already-exists") {
+          return res.status(409).json({ error: "An account with this email already exists. Ask the employee to sign in or use a different email." });
+        }
+        throw error;
+      }
+
+      const uid = authUser.uid;
+      const refs = crmStaffRefs(req.crm.shopId, uid);
+      const existingProfile = await refs.userRef.get();
+      if (existingProfile.exists && existingProfile.data().shopId &&
+          existingProfile.data().shopId !== req.crm.shopId) {
+        await admin.auth().deleteUser(uid);
+        createdAuthUser = null;
+        return res.status(409).json({ error: "This account is already linked to another workspace" });
+      }
+
+      const now = FieldValue.serverTimestamp();
+      const batch = db.batch();
+      batch.set(refs.userRef, {
+        shopId: req.crm.shopId,
+        displayName,
+        email,
+        updatedAt: now
+      }, { merge: true });
+      batch.set(refs.memberRef, {
+        displayName, email, phone, department, role,
+        status: "active",
+        createdBy: req.user.uid,
+        joinedAt: now,
+        updatedAt: now
+      }, { merge: true });
+      batch.set(refs.teamRef, {
+        uid, displayName, email, phone, department, role,
+        status: "active",
+        createdBy: req.user.uid,
+        createdAt: now,
+        updatedAt: now
+      }, { merge: true });
+      await batch.commit();
+
+      let passwordSetupLink = null;
+      let setupLinkWarning = null;
+      try {
+        passwordSetupLink = await admin.auth().generatePasswordResetLink(email, {
+          url: "https://nodbilling.web.app/",
+          handleCodeInApp: false
+        });
+      } catch (linkError) {
+        console.error("Employee password setup link generation failed:", linkError);
+        setupLinkWarning = "Account created, but the password setup link could not be generated. Use Firebase Authentication password reset.";
+      }
+
+      return res.status(201).json({
+        success: true,
+        uid,
+        email,
+        passwordSetupLink,
+        message: passwordSetupLink
+          ? "Employee account created. Share the password setup link with the employee securely."
+          : "Employee account created.",
+        warning: setupLinkWarning
+      });
+    } catch (error) {
+      if (createdAuthUser?.uid) {
+        try { await admin.auth().deleteUser(createdAuthUser.uid); } catch (_) {}
+      }
+      console.error("CRM staff creation failed:", error);
+      return res.status(500).json({ error: "Unable to create employee account" });
+    }
+  }
+);
+
+// Update non-security profile fields and role.
+app.post("/api/crm/staff/update", authenticate, crmAuthenticate,
+  crmRequireRoles("owner", "admin"), async (req, res) => {
+    try {
+      const uid = crmCleanString(req.body.uid, 128);
+      if (!uid || uid === req.user.uid) return res.status(400).json({ error: "A valid employee UID is required" });
+
+      const refs = crmStaffRefs(req.crm.shopId, uid);
+      const memberSnap = await refs.memberRef.get();
+      if (!memberSnap.exists || memberSnap.data().status !== "active") {
+        return res.status(404).json({ error: "Active employee not found" });
+      }
+
+      const currentRole = crmRole(memberSnap.data());
+      if (currentRole === "owner") return res.status(403).json({ error: "Owner role cannot be changed here" });
+
+      const updates = { updatedAt: FieldValue.serverTimestamp() };
+      if (req.body.displayName !== undefined) {
+        const value = crmCleanString(req.body.displayName, 120);
+        if (value.length < 2) return res.status(400).json({ error: "Invalid employee name" });
+        updates.displayName = value;
+      }
+      if (req.body.phone !== undefined) updates.phone = crmCleanString(req.body.phone, 30);
+      if (req.body.department !== undefined) updates.department = crmCleanString(req.body.department, 80);
+      if (req.body.role !== undefined) {
+        const role = String(req.body.role).toLowerCase().replace(/[\s-]+/g, "_");
+        if (!CRM_ROLES.has(role) || role === "owner" || role === "admin") {
+          return res.status(400).json({ error: "Invalid employee role" });
+        }
+        updates.role = role;
+      }
+
+      const batch = db.batch();
+      batch.set(refs.memberRef, updates, { merge: true });
+      batch.set(refs.teamRef, updates, { merge: true });
+      if (updates.displayName !== undefined) {
+        batch.set(refs.userRef, { displayName: updates.displayName, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      }
+      await batch.commit();
+
+      if (updates.displayName !== undefined) {
+        await admin.auth().updateUser(uid, { displayName: updates.displayName });
+      }
+      return res.json({ success: true, message: "Employee updated" });
+    } catch (error) {
+      console.error("CRM staff update failed:", error);
+      return res.status(500).json({ error: "Unable to update employee" });
+    }
+  }
+);
+
+// Deactivate login and membership, then redistribute that employee's pending leads.
+app.post("/api/crm/staff/deactivate", authenticate, crmAuthenticate,
+  crmRequireRoles("owner", "admin"), async (req, res) => {
+    try {
+      const uid = crmCleanString(req.body.uid, 128);
+      if (!uid || uid === req.user.uid) return res.status(400).json({ error: "A different employee UID is required" });
+
+      const refs = crmStaffRefs(req.crm.shopId, uid);
+      const memberSnap = await refs.memberRef.get();
+      if (!memberSnap.exists) return res.status(404).json({ error: "Employee not found" });
+      if (crmRole(memberSnap.data()) === "owner") return res.status(403).json({ error: "The workspace owner cannot be deactivated" });
+
+      await admin.auth().updateUser(uid, { disabled: true });
+      const batch = db.batch();
+      batch.set(refs.memberRef, { status: "inactive", deactivatedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      batch.set(refs.teamRef, { status: "inactive", deactivatedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      await batch.commit();
+
+      const activeSales = await crmGetActiveSalesStaff(req.crm.shopId);
+      if (!activeSales.length) {
+        return res.json({ success: true, reassigned: 0, warning: "Employee deactivated. No active Sales Executive or Telecaller is available to receive their pending leads." });
+      }
+
+      let reassigned = 0;
+      const leadsRef = db.collection("shops").doc(req.crm.shopId).collection("leads");
+      const pending = await leadsRef.where("assignedTo", "==", uid).get();
+      for (const leadDoc of pending.docs) {
+        await crmAssignOneLead({
+          shopId: req.crm.shopId,
+          leadId: leadDoc.id,
+          assignedBy: req.user.uid,
+          method: "inactive_reassignment",
+          salesStaff: activeSales
+        });
+        reassigned++;
+      }
+
+      return res.json({ success: true, reassigned, message: "Employee deactivated and pending leads redistributed" });
+    } catch (error) {
+      console.error("CRM staff deactivation failed:", error);
+      return res.status(500).json({ error: "Unable to deactivate employee" });
+    }
+  }
+);
+
+// Manual single/bulk assignment. Managers and workspace administrators may assign.
+app.post("/api/crm/leads/assign", authenticate, crmAuthenticate,
+  crmRequireRoles("owner", "admin", "manager"), async (req, res) => {
+    try {
+      const rawIds = Array.isArray(req.body.leadIds)
+        ? req.body.leadIds
+        : [req.body.leadId];
+      const leadIds = [...new Set(rawIds.map(value => String(value || "").trim()).filter(Boolean))];
+      if (!leadIds.length || leadIds.length > 200 ||
+          leadIds.some(id => !/^[a-zA-Z0-9_-]{1,150}$/.test(id))) {
+        return res.status(400).json({ error: "Provide between 1 and 200 valid lead IDs" });
+      }
+
+      const salesStaff = await crmGetActiveSalesStaff(req.crm.shopId);
+      if (!salesStaff.length) return res.status(409).json({ error: "No active Sales Executive or Telecaller is available" });
+
+      const automatic = req.body.method === "round_robin";
+      const assignedTo = crmCleanString(req.body.assignedTo, 128);
+      if (!automatic && !assignedTo) return res.status(400).json({ error: "Select an employee or use round_robin" });
+
+      const results = [];
+      let skippedAlreadyAssigned = 0;
+      for (const leadId of leadIds) {
+        const assignment = await crmAssignOneLead({
+          shopId: req.crm.shopId,
+          leadId,
+          assignedTo: automatic ? null : assignedTo,
+          assignedBy: req.user.uid,
+          method: automatic ? "round_robin" : "manual",
+          salesStaff
+        });
+        if (assignment) results.push(assignment);
+        else skippedAlreadyAssigned++;
+      }
+
+      return res.json({
+        success: true,
+        assignedCount: results.length,
+        skippedAlreadyAssigned,
+        assignments: results
+      });
+    } catch (error) {
+      console.error("CRM lead assignment failed:", error);
+      return res.status(400).json({ error: error.message || "Unable to assign leads" });
+    }
+  }
+);
+
+// Explicit round-robin assignment for a batch of leads.
+app.post("/api/crm/leads/auto-assign", authenticate, crmAuthenticate,
+  crmRequireRoles("owner", "admin", "manager"), async (req, res) => {
+    try {
+      const rawIds = Array.isArray(req.body.leadIds) ? req.body.leadIds : [req.body.leadId];
+      const leadIds = [...new Set(rawIds.map(value => String(value || "").trim()).filter(Boolean))];
+      if (!leadIds.length || leadIds.length > 200 ||
+          leadIds.some(id => !/^[a-zA-Z0-9_-]{1,150}$/.test(id))) {
+        return res.status(400).json({ error: "Provide between 1 and 200 valid lead IDs" });
+      }
+      const salesStaff = await crmGetActiveSalesStaff(req.crm.shopId);
+      if (!salesStaff.length) return res.status(409).json({ error: "No active Sales Executive or Telecaller is available" });
+
+      const assignments = [];
+      for (const leadId of leadIds) {
+        const leadSnap = await db.collection("shops").doc(req.crm.shopId)
+          .collection("leads").doc(leadId).get();
+        if (!leadSnap.exists) throw new Error(`Lead not found: ${leadId}`);
+        if (leadSnap.data().assignedTo) continue;
+        const assignment = await crmAssignOneLead({
+          shopId: req.crm.shopId,
+          leadId,
+          assignedBy: req.user.uid,
+          method: "round_robin",
+          salesStaff
+        });
+        if (assignment) assignments.push(assignment);
+      }
+      return res.json({
+        success: true,
+        assignedCount: assignments.length,
+        skippedAlreadyAssigned: leadIds.length - assignments.length,
+        assignments
+      });
+    } catch (error) {
+      console.error("CRM auto assignment failed:", error);
+      return res.status(400).json({ error: error.message || "Unable to auto-assign leads" });
+    }
+  }
+);
+
+// ================= END CRM STAFF & LEAD ASSIGNMENT API =================
+
+
 app.listen(process.env.PORT || 3000, () => {
   console.log("NodDesk Payment Backend started");
 });
-
